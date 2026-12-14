@@ -25,6 +25,149 @@ while True:
     print("FPS:", round(clock.fps(), 1))
 "#;
 
+pub const TEMPLATE_BLOB_UART: &str = r#"# 色块追踪 + UART 串口封包 (兼容 v5.0+ / v4.x)
+import time, ustruct
+from machine import UART
+
+try:
+    import csi
+    cam = csi.CSI()
+    cam.reset()
+    cam.pixformat(csi.RGB565)
+    cam.framesize(csi.QVGA)
+    snap = cam.snapshot
+except ImportError:
+    import sensor
+    sensor.reset()
+    sensor.set_pixformat(sensor.RGB565)
+    sensor.set_framesize(sensor.QVGA)
+    sensor.set_auto_gain(False)
+    sensor.set_auto_whitebal(False)
+    sensor.skip_frames(time=1000)
+    snap = sensor.snapshot
+
+thresholds = [(30, 80, 20, 80, 10, 70)]
+uart = UART(3, 115200)
+clock = time.clock()
+
+while True:
+    clock.tick()
+    img = snap()
+    blobs = img.find_blobs(thresholds, pixels_threshold=80, area_threshold=80, merge=True)
+    if blobs:
+        b = max(blobs, key=lambda x: x.pixels())
+        img.draw_rectangle(b.rect(), color=(0, 255, 0))
+        img.draw_cross(b.cx(), b.cy(), color=(255, 0, 0))
+        err_x = b.cx() - img.width() // 2
+        err_y = b.cy() - img.height() // 2
+        uart.write(ustruct.pack("<BBhhB", 0xAA, 0x55, err_x, err_y, 0x0D))
+        print("err_x:", err_x, "err_y:", err_y, "fps:", round(clock.fps(), 1))
+"#;
+
+pub const TEMPLATE_APRILTAG: &str = r#"# AprilTag 识别与位姿测距 (TAG36H11)
+import time, math
+
+try:
+    import csi
+    cam = csi.CSI()
+    cam.reset()
+    cam.pixformat(csi.RGB565)
+    cam.framesize(csi.QQVGA)
+    snap = cam.snapshot
+except ImportError:
+    import sensor
+    sensor.reset()
+    sensor.set_pixformat(sensor.RGB565)
+    sensor.set_framesize(sensor.QQVGA)
+    sensor.skip_frames(time=1000)
+    snap = sensor.snapshot
+
+clock = time.clock()
+while True:
+    clock.tick()
+    img = snap()
+    for tag in img.find_apriltags():
+        img.draw_rectangle(tag.rect(), color=(255, 220, 0))
+        img.draw_cross(tag.cx(), tag.cy(), color=(0, 255, 0))
+        deg = round(math.degrees(tag.z_rotation()), 1)
+        print("id:", tag.id(), "cx:", tag.cx(), "cy:", tag.cy(), "deg:", deg)
+"#;
+
+pub const TEMPLATE_LINE_FOLLOW: &str = r#"# 黑线巡线线性回归 (Robust Line Following)
+import time
+
+try:
+    import csi
+    cam = csi.CSI()
+    cam.reset()
+    cam.pixformat(csi.GRAYSCALE)
+    cam.framesize(csi.QQVGA)
+    snap = cam.snapshot
+except ImportError:
+    import sensor
+    sensor.reset()
+    sensor.set_pixformat(sensor.GRAYSCALE)
+    sensor.set_framesize(sensor.QQVGA)
+    sensor.skip_frames(time=1000)
+    snap = sensor.snapshot
+
+thresholds = [(0, 65)]
+clock = time.clock()
+
+while True:
+    clock.tick()
+    img = snap()
+    line = img.get_regression(thresholds, robust=True)
+    if line and line.magnitude() > 6:
+        img.draw_line(line.line(), color=255)
+        rho_err = abs(line.rho()) - img.width() / 2.0
+        theta_err = line.theta() - 180 if line.theta() > 90 else line.theta()
+        print("rho_err:", round(rho_err, 1), "theta_err:", theta_err, "mag:", line.magnitude())
+"#;
+
+pub const OPENMV_TEMPLATES: &[(&str, &str)] = &[
+    ("基础画面预览 (v5/v4 兼容)", DEFAULT_OPENMV_SCRIPT),
+    ("色块追踪 + UART 封包", TEMPLATE_BLOB_UART),
+    ("AprilTag 识别与角度", TEMPLATE_APRILTAG),
+    ("黑线巡线线性回归", TEMPLATE_LINE_FOLLOW),
+];
+
+/// Replace the first `thresholds = [...]` assignment in `code` with `thresholds = [<tuple>]`,
+/// or prepend it near the top if none exists. Returns true if modified.
+pub fn replace_or_insert_lab_threshold(code: &mut String, tuple_str: &str) -> bool {
+    let replacement = format!("thresholds = [{tuple_str}]");
+    let mut out = String::with_capacity(code.len() + 64);
+    let mut replaced = false;
+    for line in code.lines() {
+        let trimmed = line.trim_start();
+        if !replaced
+            && (trimmed.starts_with("thresholds =")
+                || trimmed.starts_with("thresholds=")
+                || trimmed.starts_with("THRESHOLD =")
+                || trimmed.starts_with("threshold ="))
+        {
+            let indent_len = line.len() - trimmed.len();
+            out.push_str(&line[..indent_len]);
+            out.push_str(&replacement);
+            out.push('\n');
+            replaced = true;
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !replaced {
+        let mut prefixed = String::with_capacity(code.len() + replacement.len() + 4);
+        prefixed.push_str(&replacement);
+        prefixed.push('\n');
+        prefixed.push_str(code);
+        *code = prefixed;
+    } else {
+        *code = out;
+    }
+    true
+}
+
 const PY_KEYWORDS: &[&str] = &[
     "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class",
     "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global",

@@ -2,10 +2,12 @@
 
 mod app;
 mod config;
+mod dfu;
 mod editor;
 mod lab;
 mod mcp;
 mod protocol_v2;
+mod recorder;
 mod server;
 mod state;
 mod usbdbg;
@@ -54,6 +56,8 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             // Thread 2: USBDBG / Protocol V2 serial communication worker thread
             usbdbg::spawn_usbdbg_worker(Arc::clone(&shared), cmd_rx, cc.egui_ctx.clone());
+            // Background async serial port scanner (keeps UI thread 0ms non-blocking)
+            server::spawn_port_scanner(Arc::clone(&shared), cc.egui_ctx.clone());
             Ok(Box::new(OpenMvApp::new(cc, shared, cmd_tx, cli.http_port)))
         }),
     )

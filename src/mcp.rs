@@ -1,11 +1,20 @@
-use crate::lab::{compute_lab_mask, compute_pixel_roi_lab_stats};
+use crate::lab::{
+    compute_auto_lab, compute_batch_lab_regions, compute_lab_mask, compute_pixel_roi_lab_stats,
+    simulate_lab_blobs, LabBatchRegion,
+};
 use crate::server::{
-    frame_to_jpeg, list_serial_ports_dto, save_burst_capture, save_frame_snapshot,
-    save_mask_snapshot,
+    build_device_info_json, frame_to_jpeg, list_serial_ports_dto, next_fs_req_id, run_fs_probe,
+    run_test_script_closed_loop, save_blobs_snapshot, save_burst_capture, save_diff_snapshot,
+    save_frame_snapshot, save_mask_snapshot,
 };
 use crate::state::{AppShared, LabThreshold, WorkerCommand};
-use crate::util::base64_encode;
-use crate::vision::{draw_grid_overlay, encode_rgb_to_jpeg};
+use crate::util::{
+    base64_decode, base64_encode, build_fs_delete_script, build_fs_list_script,
+    build_fs_read_script, build_fs_write_script,
+};
+use crate::vision::{
+    compare_before_after_frames, compute_image_metrics, draw_grid_overlay, encode_rgb_to_jpeg,
+};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -203,6 +212,160 @@ fn mcp_tool_definitions() -> Value {
                 "properties": {
                     "script": { "type": "string", "description": "Python script to save as /main.py" },
                     "reset": { "type": "boolean", "description": "Soft-reboot immediately after writing", "default": true }
+                }
+            }
+        },
+        {
+            "name": "openmv_lab_batch",
+            "description": "Sample LAB stats for multiple regions at once (e.g. target + background distractors) and compute each background region's overlap conflict ratio against the target's robust threshold.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["regions"],
+                "properties": {
+                    "regions": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["x", "y", "w", "h"],
+                            "properties": {
+                                "name": { "type": "string" },
+                                "role": { "type": "string", "enum": ["target", "background"] },
+                                "x": { "type": "integer" },
+                                "y": { "type": "integer" },
+                                "w": { "type": "integer" },
+                                "h": { "type": "integer" },
+                                "trim": { "type": "number", "default": 0 }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        {
+            "name": "openmv_mask_blobs",
+            "description": "PC-side OpenMV find_blobs() simulator (8-connected components). Returns detected blobs (x,y,w,h,cx,cy,pixels,density), noise count, and an inline annotated image with bounding boxes — zero camera rerun needed.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["l_min", "l_max", "a_min", "a_max", "b_min", "b_max"],
+                "properties": {
+                    "l_min": { "type": "integer" },
+                    "l_max": { "type": "integer" },
+                    "a_min": { "type": "integer" },
+                    "a_max": { "type": "integer" },
+                    "b_min": { "type": "integer" },
+                    "b_max": { "type": "integer" },
+                    "min_pixels": { "type": "integer", "default": 20 },
+                    "min_area": { "type": "integer", "default": 20 },
+                    "max_blobs": { "type": "integer", "default": 16 },
+                    "overlay": { "type": "boolean", "default": true },
+                    "boxes": { "type": "boolean", "default": true },
+                    "grid": { "type": "boolean", "default": false }
+                }
+            }
+        },
+        {
+            "name": "openmv_test_script",
+            "description": "Smart closed-loop script test with early exit: pushes Python script, exits immediately when `expect` pattern appears in logs or when `fail` pattern (default Traceback|Error) occurs, and returns structured result + inline frame.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["script"],
+                "properties": {
+                    "script": { "type": "string" },
+                    "expect": { "type": "string", "description": "Pipe-separated expected log tokens (e.g. 'FPS:|BLOB:')" },
+                    "fail": { "type": "string", "description": "Pipe-separated failure tokens (default 'Traceback|Error|SyntaxError|MemoryError')" },
+                    "timeout_ms": { "type": "integer", "default": 3000 },
+                    "capture_frame": { "type": "boolean", "default": true },
+                    "grid": { "type": "boolean", "default": true },
+                    "sync_editor": { "type": "boolean", "default": false }
+                }
+            }
+        },
+        {
+            "name": "openmv_metrics",
+            "description": "Compute quantitative image quality diagnostics: luma mean/std, overexposed/underexposed pixel ratios, Laplacian focus sharpness score, RGB means, inter-frame motion diff, and actionable warnings.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "openmv_fs",
+            "description": "Read/write/list/delete files on OpenMV onboard Flash/SD card (e.g. inspect /main.py, write /thresholds.json, check free space).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "read", "write", "delete"] },
+                    "path": { "type": "string", "description": "File or directory path (default '/' for list)" },
+                    "content": { "type": "string", "description": "UTF-8 file content for action='write'" },
+                    "content_b64": { "type": "string", "description": "Optional base64 content for binary action='write'" },
+                    "max_bytes": { "type": "integer", "default": 65536 }
+                }
+            }
+        },
+        {
+            "name": "openmv_editor",
+            "description": "Read or update the built-in Python code editor in OpenMV Lite GUI for seamless human + AI co-editing.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["get", "set"] },
+                    "code": { "type": "string", "description": "New Python code when action='set'" },
+                    "run": { "type": "boolean", "description": "Immediately push and run after updating editor", "default": false }
+                }
+            }
+        },
+        {
+            "name": "openmv_device_info",
+            "description": "Inspect connected OpenMV protocol/firmware version, recommended API (`csi` for v5+ vs `sensor` for v4.x), and optionally probe board model, MicroPython version, free RAM (`gc.mem_free`), and available modules.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "probe": { "type": "boolean", "description": "Run a brief MicroPython probe to query board hardware and free RAM", "default": false }
+                }
+            }
+        },
+        {
+            "name": "openmv_auto_lab",
+            "description": "Automatically compute an optimal LAB threshold for a target ROI while suppressing one or more background distractor ROIs, returning target_recall and background_fp_ratio.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["target"],
+                "properties": {
+                    "target": {
+                        "type": "object",
+                        "required": ["x", "y", "w", "h"],
+                        "properties": {
+                            "x": { "type": "integer" },
+                            "y": { "type": "integer" },
+                            "w": { "type": "integer" },
+                            "h": { "type": "integer" }
+                        }
+                    },
+                    "backgrounds": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["x", "y", "w", "h"],
+                            "properties": {
+                                "x": { "type": "integer" },
+                                "y": { "type": "integer" },
+                                "w": { "type": "integer" },
+                                "h": { "type": "integer" }
+                            }
+                        }
+                    },
+                    "min_recall": { "type": "number", "default": 0.85 }
+                }
+            }
+        },
+        {
+            "name": "openmv_diff",
+            "description": "Anchor a baseline frame (`action='anchor'`) or compare current live frame against the anchored frame (`action='compare'`), returning quantitative metric deltas and an inline Before/After side-by-side image.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["anchor", "compare"], "default": "compare" },
+                    "label": { "type": "string", "default": "before" },
+                    "grid": { "type": "boolean", "default": false }
                 }
             }
         }
@@ -479,6 +642,325 @@ fn execute_mcp_tool(
                 ),
                 Err(e) => tool_text(json!({ "error": format!("{e}") }), true),
             }
+        }
+
+        "openmv_lab_batch" => {
+            let Some(frame) = shared.read().ok().and_then(|st| st.frame.clone()) else {
+                return tool_text(json!({ "error": "no frame available" }), true);
+            };
+            let Some(raw_regions) = args.get("regions") else {
+                return tool_text(json!({ "error": "missing required parameter: regions" }), true);
+            };
+            let regions: Vec<LabBatchRegion> = match serde_json::from_value(raw_regions.clone()) {
+                Ok(r) => r,
+                Err(e) => return tool_text(json!({ "error": format!("invalid regions: {e}") }), true),
+            };
+            let results = compute_batch_lab_regions(&frame.rgb, frame.width, frame.height, &regions);
+            tool_text(
+                json!({
+                    "width": frame.width,
+                    "height": frame.height,
+                    "results": results,
+                }),
+                false,
+            )
+        }
+
+        "openmv_mask_blobs" => {
+            let Some(frame) = shared.read().ok().and_then(|st| st.frame.clone()) else {
+                return tool_text(json!({ "error": "no frame available" }), true);
+            };
+            let get_i32 = |k: &str, d: i32| args.get(k).and_then(|v| v.as_i64()).map(|n| n as i32).unwrap_or(d);
+            let thr = LabThreshold {
+                l_min: get_i32("l_min", 0).clamp(0, 100),
+                l_max: get_i32("l_max", 100).clamp(0, 100),
+                a_min: get_i32("a_min", -128).clamp(-128, 127),
+                a_max: get_i32("a_max", 127).clamp(-128, 127),
+                b_min: get_i32("b_min", -128).clamp(-128, 127),
+                b_max: get_i32("b_max", 127).clamp(-128, 127),
+            };
+            let min_pixels = args.get("min_pixels").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+            let min_area = args.get("min_area").and_then(|v| v.as_u64()).unwrap_or(20) as u32;
+            let max_blobs = args.get("max_blobs").and_then(|v| v.as_u64()).unwrap_or(16).clamp(1, 100) as usize;
+            let overlay = args.get("overlay").and_then(|v| v.as_bool()).unwrap_or(true);
+            let boxes = args.get("boxes").and_then(|v| v.as_bool()).unwrap_or(true);
+            let grid = args.get("grid").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            let (summary, mut vis_rgb) = simulate_lab_blobs(
+                &frame.rgb,
+                frame.width,
+                frame.height,
+                thr,
+                min_pixels,
+                min_area,
+                max_blobs,
+                overlay,
+                boxes,
+            );
+            if grid {
+                vis_rgb = draw_grid_overlay(&vis_rgb, frame.width, frame.height, None);
+            }
+            let jpeg = match encode_rgb_to_jpeg(&vis_rgb, frame.width, frame.height, 86) {
+                Ok(b) => b,
+                Err(e) => return tool_text(json!({ "error": e }), true),
+            };
+            let path = save_blobs_snapshot(&jpeg).ok();
+            tool_text_and_image(json!({ "path": path, "summary": summary }), &jpeg)
+        }
+
+        "openmv_test_script" => {
+            let Some(script) = args.get("script").and_then(|v| v.as_str()) else {
+                return tool_text(json!({ "error": "missing required parameter: script" }), true);
+            };
+            let expect = args.get("expect").and_then(|v| v.as_str());
+            let fail = args.get("fail").and_then(|v| v.as_str());
+            let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(3000);
+            let capture_frame = args.get("capture_frame").and_then(|v| v.as_bool()).unwrap_or(true);
+            let grid = args.get("grid").and_then(|v| v.as_bool()).unwrap_or(true);
+            let sync_editor = args.get("sync_editor").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            match run_test_script_closed_loop(
+                shared,
+                cmd_tx,
+                script.to_owned(),
+                expect,
+                fail,
+                timeout_ms,
+                capture_frame,
+                grid,
+                sync_editor,
+            ) {
+                Ok((outcome, Some(jpeg))) => tool_text_and_image(json!(outcome), &jpeg),
+                Ok((outcome, None)) => tool_text(json!(outcome), !outcome.passed),
+                Err(e) => tool_text(json!({ "error": e }), true),
+            }
+        }
+
+        "openmv_metrics" => {
+            let (frame_opt, prev_opt) = match shared.read() {
+                Ok(st) => (st.frame.clone(), st.prev_frame.clone()),
+                Err(_) => return tool_text(json!({ "error": "state lock poisoned" }), true),
+            };
+            let Some(frame) = frame_opt else {
+                return tool_text(json!({ "error": "no frame available" }), true);
+            };
+            let metrics = compute_image_metrics(&frame, prev_opt.as_deref());
+            tool_text(json!(metrics), false)
+        }
+
+        "openmv_fs" => {
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+            let req_id = next_fs_req_id();
+            match action {
+                "list" => {
+                    let dir = args.get("path").and_then(|v| v.as_str()).unwrap_or("/");
+                    let probe = build_fs_list_script(dir, req_id);
+                    match run_fs_probe(shared, cmd_tx, probe, req_id, 3000) {
+                        Ok(val) => tool_text(val, false),
+                        Err(e) => tool_text(json!({ "error": e }), true),
+                    }
+                }
+                "read" => {
+                    let Some(path) = args.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+                        return tool_text(json!({ "error": "missing required parameter: path" }), true);
+                    };
+                    let max_bytes = args.get("max_bytes").and_then(|v| v.as_u64()).unwrap_or(65_536).clamp(1, 262_144) as usize;
+                    let probe = build_fs_read_script(path, max_bytes, req_id);
+                    match run_fs_probe(shared, cmd_tx, probe, req_id, 4000) {
+                        Ok(mut val) => {
+                            if let Some(b64) = val.get("content_b64").and_then(|v| v.as_str()) {
+                                if let Ok(bytes) = base64_decode(b64) {
+                                    if let Ok(text) = String::from_utf8(bytes) {
+                                        if let Some(obj) = val.as_object_mut() {
+                                            obj.insert("content".to_owned(), Value::String(text));
+                                        }
+                                    }
+                                }
+                            }
+                            tool_text(val, false)
+                        }
+                        Err(e) => tool_text(json!({ "error": e }), true),
+                    }
+                }
+                "write" => {
+                    let Some(path) = args.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+                        return tool_text(json!({ "error": "missing required parameter: path" }), true);
+                    };
+                    let data = if let Some(b64) = args.get("content_b64").and_then(|v| v.as_str()) {
+                        match base64_decode(b64) {
+                            Ok(b) => b,
+                            Err(e) => return tool_text(json!({ "error": e }), true),
+                        }
+                    } else if let Some(text) = args.get("content").and_then(|v| v.as_str()) {
+                        text.as_bytes().to_vec()
+                    } else {
+                        return tool_text(json!({ "error": "provide `content` or `content_b64`" }), true);
+                    };
+                    let probe = build_fs_write_script(path, &data, req_id);
+                    match run_fs_probe(shared, cmd_tx, probe, req_id, 5000) {
+                        Ok(val) => tool_text(val, false),
+                        Err(e) => tool_text(json!({ "error": e }), true),
+                    }
+                }
+                "delete" => {
+                    let Some(path) = args.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+                        return tool_text(json!({ "error": "missing required parameter: path" }), true);
+                    };
+                    let probe = build_fs_delete_script(path, req_id);
+                    match run_fs_probe(shared, cmd_tx, probe, req_id, 3000) {
+                        Ok(val) => tool_text(val, false),
+                        Err(e) => tool_text(json!({ "error": e }), true),
+                    }
+                }
+                _ => tool_text(json!({ "error": format!("unknown fs action: {action}") }), true),
+            }
+        }
+
+        "openmv_editor" => {
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("get");
+            match action {
+                "get" => match shared.read() {
+                    Ok(st) => tool_text(
+                        json!({
+                            "file": st.editor_file,
+                            "revision": st.editor_revision,
+                            "lines": st.editor_code.lines().count(),
+                            "code": st.editor_code,
+                        }),
+                        false,
+                    ),
+                    Err(_) => tool_text(json!({ "error": "state lock poisoned" }), true),
+                },
+                "set" => {
+                    let Some(code) = args.get("code").and_then(|v| v.as_str()) else {
+                        return tool_text(json!({ "error": "missing required parameter: code" }), true);
+                    };
+                    let run_now = args.get("run").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let rev = match shared.write() {
+                        Ok(mut st) => {
+                            st.editor_code = code.to_owned();
+                            st.editor_revision = st.editor_revision.wrapping_add(1);
+                            st.push_system_log(format!(
+                                "[协同] AI 已更新内置编辑器代码 ({} 字节{})",
+                                code.len(),
+                                if run_now { ", 立即推送运行" } else { "" }
+                            ));
+                            st.editor_revision
+                        }
+                        Err(_) => return tool_text(json!({ "error": "state lock poisoned" }), true),
+                    };
+                    if run_now {
+                        if let Err(e) = cmd_tx.send(WorkerCommand::ExecScript {
+                            script: code.to_owned(),
+                        }) {
+                            return tool_text(json!({ "error": format!("{e}") }), true);
+                        }
+                    }
+                    tool_text(json!({ "ok": true, "revision": rev, "ran": run_now }), false)
+                }
+                _ => tool_text(json!({ "error": format!("unknown editor action: {action}") }), true),
+            }
+        }
+
+        "openmv_device_info" => {
+            let probe = args.get("probe").and_then(|v| v.as_bool()).unwrap_or(false);
+            match build_device_info_json(shared, cmd_tx, probe) {
+                Ok(val) => tool_text(val, false),
+                Err(e) => tool_text(json!({ "error": e }), true),
+            }
+        }
+
+        "openmv_auto_lab" => {
+            let Some(frame) = shared.read().ok().and_then(|st| st.frame.clone()) else {
+                return tool_text(json!({ "error": "no frame available" }), true);
+            };
+            let Some(raw_target) = args.get("target") else {
+                return tool_text(json!({ "error": "missing required parameter: target" }), true);
+            };
+            let target: LabBatchRegion = match serde_json::from_value(raw_target.clone()) {
+                Ok(r) => r,
+                Err(e) => return tool_text(json!({ "error": format!("invalid target: {e}") }), true),
+            };
+            let backgrounds: Vec<LabBatchRegion> = args
+                .get("backgrounds")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let min_recall = args
+                .get("min_recall")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.85) as f32;
+            match compute_auto_lab(
+                &frame.rgb,
+                frame.width,
+                frame.height,
+                &target,
+                &backgrounds,
+                min_recall,
+            ) {
+                Some(res) => tool_text(json!(res), false),
+                None => tool_text(json!({ "error": "invalid target ROI" }), true),
+            }
+        }
+
+        "openmv_diff" => {
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("compare");
+            let grid = args.get("grid").and_then(|v| v.as_bool()).unwrap_or(false);
+            if action == "anchor" {
+                let label = args
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("before")
+                    .to_owned();
+                let res = match shared.write() {
+                    Ok(mut st) => {
+                        if let Some(f) = st.frame.clone() {
+                            let seq = f.seq;
+                            let (w, h) = (f.width, f.height);
+                            st.anchor_frame = Some(f);
+                            st.anchor_label = Some(label.clone());
+                            Ok((seq, w, h))
+                        } else {
+                            Err("no frame available to anchor")
+                        }
+                    }
+                    Err(_) => Err("state lock poisoned"),
+                };
+                return match res {
+                    Ok((seq, w, h)) => tool_text(
+                        json!({ "ok": true, "action": "anchor", "label": label, "frame_seq": seq, "width": w, "height": h }),
+                        false,
+                    ),
+                    Err(e) => tool_text(json!({ "error": e }), true),
+                };
+            }
+
+            let (anchor_opt, current_opt, anchor_label) = match shared.read() {
+                Ok(st) => (
+                    st.anchor_frame.clone().or_else(|| st.prev_frame.clone()),
+                    st.frame.clone(),
+                    st.anchor_label.clone(),
+                ),
+                Err(_) => return tool_text(json!({ "error": "state lock poisoned" }), true),
+            };
+            let (Some(before), Some(after)) = (anchor_opt, current_opt) else {
+                return tool_text(
+                    json!({ "error": "need an anchored frame (action='anchor') and a live frame" }),
+                    true,
+                );
+            };
+            let (report, dw, dh, rgb) = match compare_before_after_frames(&before, &after, grid) {
+                Ok(v) => v,
+                Err(e) => return tool_text(json!({ "error": e }), true),
+            };
+            let jpeg = match encode_rgb_to_jpeg(&rgb, dw, dh, 86) {
+                Ok(b) => b,
+                Err(e) => return tool_text(json!({ "error": e }), true),
+            };
+            let path = save_diff_snapshot(&jpeg).ok();
+            tool_text_and_image(
+                json!({ "anchor_label": anchor_label, "width": dw, "height": dh, "path": path, "diff": report }),
+                &jpeg,
+            )
         }
 
         _ => tool_text(json!({ "error": format!("unknown tool: {name}") }), true),

@@ -34,6 +34,7 @@ const OP_PROTO_GET_CAPS: u8 = 0x01;
 const OP_PROTO_SET_CAPS: u8 = 0x02;
 const OP_PROTO_VERSION: u8 = 0x04;
 const OP_SYS_RESET: u8 = 0x10;
+const OP_SYS_BOOT: u8 = 0x11;
 const OP_CHANNEL_LIST: u8 = 0x20;
 const OP_CHANNEL_POLL: u8 = 0x21;
 const OP_CHANNEL_LOCK: u8 = 0x22;
@@ -618,6 +619,11 @@ impl ProtocolV2Client {
     pub fn sys_reset(&mut self) -> Result<(), UsbDbgError> {
         // SYS_RESET immediately reboots the board and never sends a response
         self.send_packet(OP_SYS_RESET, 0, 0, &[], None)
+    }
+
+    pub fn sys_boot(&mut self) -> Result<(), UsbDbgError> {
+        // SYS_BOOT immediately jumps into OpenMV DFU bootloader without physical jumper
+        self.send_packet(OP_SYS_BOOT, 0, 0, &[], None)
     }
 
     pub fn fb_enable(&mut self, enable: bool) -> Result<(), UsbDbgError> {

@@ -335,6 +335,13 @@ impl OpenMvDevice {
         }
     }
 
+    fn protocol_and_fw(&self) -> (String, Option<String>) {
+        match self {
+            OpenMvDevice::V2(v2) => ("v2".to_owned(), Some(v2.firmware_version.clone())),
+            OpenMvDevice::LegacyV1(_) => ("v1".to_owned(), None),
+        }
+    }
+
     fn fb_enable(&mut self, enable: bool) -> Result<(), UsbDbgError> {
         match self {
             OpenMvDevice::V2(v2) => v2.fb_enable(enable),
@@ -346,6 +353,13 @@ impl OpenMvDevice {
         match self {
             OpenMvDevice::V2(v2) => v2.sys_reset(),
             OpenMvDevice::LegacyV1(v1) => v1.sys_reset(),
+        }
+    }
+
+    fn sys_boot(&mut self) -> Result<(), UsbDbgError> {
+        match self {
+            OpenMvDevice::V2(v2) => v2.sys_boot(),
+            OpenMvDevice::LegacyV1(v1) => v1.script_exec("import machine\nmachine.bootloader()\n"),
         }
     }
 
@@ -455,6 +469,8 @@ fn disconnect_and_reset(
     if let Ok(mut st) = shared.write() {
         st.connected = false;
         st.port_name = None;
+        st.protocol_version = None;
+        st.firmware_version = None;
         st.fps = 0.0;
         st.status_message = if waiting_reconnect {
             "等待重连...".to_owned()
@@ -508,6 +524,7 @@ fn worker_loop(shared: AppShared, cmd_rx: Receiver<WorkerCommand>, egui_ctx: egu
                         OpenMvDevice::open_auto_verified(&target_port, ctx.last_baud_rate)
                     {
                         let proto_label = dev.protocol_label();
+                        let (proto_ver, fw_ver) = dev.protocol_and_fw();
                         let fb_res = dev.fb_enable(true);
                         ctx.last_port_name = Some(target_port.clone());
                         ctx.consecutive_timeouts = 0;
@@ -518,6 +535,8 @@ fn worker_loop(shared: AppShared, cmd_rx: Receiver<WorkerCommand>, egui_ctx: egu
                         if let Ok(mut st) = shared.write() {
                             st.connected = true;
                             st.port_name = Some(target_port.clone());
+                            st.protocol_version = Some(proto_ver);
+                            st.firmware_version = fw_ver;
                             st.fps = 0.0;
                             st.status_message = format!("已连接 {target_port}");
                             st.push_system_log(format!(
@@ -586,7 +605,13 @@ fn worker_loop(shared: AppShared, cmd_rx: Receiver<WorkerCommand>, egui_ctx: egu
                     };
 
                     if let Ok(mut st) = shared.write() {
-                        st.frame = Some(Arc::new(frame));
+                        let arc_frame = Arc::new(frame);
+                        st.prev_frame = st.frame.take();
+                        st.frame = Some(Arc::clone(&arc_frame));
+                        if st.frame_history.len() >= crate::state::MAX_HISTORY_FRAMES {
+                            st.frame_history.pop_front();
+                        }
+                        st.frame_history.push_back(arc_frame);
                         if let Some(f) = updated_fps {
                             st.fps = f;
                         }
@@ -680,6 +705,7 @@ fn handle_command(
             match OpenMvDevice::open_auto(&port_name, baud_rate) {
                 Ok(mut dev) => {
                     let proto_label = dev.protocol_label();
+                    let (proto_ver, fw_ver) = dev.protocol_and_fw();
                     // Enable framebuffer streaming by default on connect
                     let fb_res = dev.fb_enable(true);
                     ctx.consecutive_timeouts = 0;
@@ -690,6 +716,8 @@ fn handle_command(
                     if let Ok(mut st) = shared.write() {
                         st.connected = true;
                         st.port_name = Some(port_name.clone());
+                        st.protocol_version = Some(proto_ver);
+                        st.firmware_version = fw_ver;
                         st.fps = 0.0;
                         st.status_message = format!("已连接 {port_name}");
                         st.push_system_log(format!(
@@ -737,6 +765,22 @@ fn handle_command(
                 );
             } else if let Ok(mut st) = shared.write() {
                 st.push_system_log("[提示] 未连接设备，无法执行软重启");
+                egui_ctx.request_repaint();
+            }
+        }
+        WorkerCommand::EnterBootloader => {
+            if let Some(dev) = client.as_mut() {
+                let _ = dev.sys_boot();
+                ctx.last_reconnect_attempt = Instant::now();
+                disconnect_and_reset(
+                    client,
+                    shared,
+                    "已发送 SYS_BOOT 指令，设备正在进入 DFU 固件更新模式（免跳线）".to_owned(),
+                    ctx.want_connected && ctx.auto_reconnect,
+                    egui_ctx,
+                );
+            } else if let Ok(mut st) = shared.write() {
+                st.push_system_log("[提示] 当前未连接串口，将直接检测已处于 DFU 模式的设备");
                 egui_ctx.request_repaint();
             }
         }
