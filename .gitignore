@@ -1,0 +1,7 @@
+/target
+/promo
+openmv_latest.jpg
+openmv_burst.jpg
+*.log
+.DS_Store
+Thumbs.db
