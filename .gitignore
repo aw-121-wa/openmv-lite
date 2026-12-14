@@ -1,7 +1,10 @@
 /target
 /promo
+/dataset
+openmv-lite*.json
 openmv_latest.jpg
 openmv_burst.jpg
+openmv_mask.jpg
 *.log
 .DS_Store
 Thumbs.db

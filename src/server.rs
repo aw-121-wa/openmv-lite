@@ -1,4 +1,6 @@
-use crate::lab::{compute_pixel_roi_lab_stats, LabStats};
+use crate::config::exe_dir;
+use crate::lab::{compute_lab_mask, compute_pixel_roi_lab_stats, LabStats};
+use crate::mcp::handle_mcp_jsonrpc;
 use crate::state::{AppShared, FrameData, LabThreshold, WorkerCommand};
 use crate::vision::{draw_grid_overlay, encode_rgb_to_jpeg, stitch_horizontal_burst};
 use serde::Serialize;
@@ -7,10 +9,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
-pub const HTTP_BIND_ADDR: &str = "127.0.0.1:18080";
 const OPENMV_VIDS: &[u16] = &[0x1209, 0x37C5, 0x0483];
 const DEFAULT_BAUD_RATE: u32 = 921_600;
 
@@ -22,6 +23,8 @@ struct StatusResponse {
     width: u32,
     height: u32,
     roi_lab: Option<LabThreshold>,
+    dataset_active: bool,
+    dataset_count: u64,
     log_cursor: u64,
     logs: Vec<String>,
 }
@@ -71,6 +74,21 @@ struct LabQueryResponse {
 }
 
 #[derive(Serialize)]
+struct MaskResponse {
+    ok: bool,
+    width: u32,
+    height: u32,
+    threshold: LabThreshold,
+    tuple: String,
+    hit_pixels: usize,
+    total_pixels: usize,
+    hit_ratio: f32,
+    overlay: bool,
+    grid: bool,
+    path: String,
+}
+
+#[derive(Serialize)]
 struct LogsResponse {
     ok: bool,
     cursor: u64,
@@ -94,12 +112,12 @@ struct BurstResponse {
 }
 
 #[derive(Serialize)]
-struct PortInfoDto {
-    port: String,
-    is_openmv: bool,
-    vid: Option<String>,
-    pid: Option<String>,
-    description: String,
+pub struct PortInfoDto {
+    pub port: String,
+    pub is_openmv: bool,
+    pub vid: Option<String>,
+    pub pid: Option<String>,
+    pub description: String,
 }
 
 #[derive(Serialize)]
@@ -115,17 +133,27 @@ struct ConnectResponse {
     port: String,
 }
 
-/// Spawns the local HTTP server thread listening on `127.0.0.1:18080`.
-pub fn spawn_http_server(shared: AppShared, cmd_tx: Sender<WorkerCommand>) {
+#[derive(Serialize)]
+struct DatasetResponse {
+    ok: bool,
+    active: bool,
+    dir: Option<String>,
+    count: u64,
+    interval_ms: u64,
+}
+
+/// Spawns the local HTTP + MCP server thread listening on `127.0.0.1:<http_port>`.
+pub fn spawn_http_server(shared: AppShared, cmd_tx: Sender<WorkerCommand>, http_port: u16) {
+    let bind_addr = format!("127.0.0.1:{http_port}");
     std::thread::Builder::new()
         .name("http-server".to_owned())
         .spawn(move || {
-            let server = match Server::http(HTTP_BIND_ADDR) {
+            let server = match Server::http(&bind_addr) {
                 Ok(s) => s,
                 Err(e) => {
                     if let Ok(mut st) = shared.write() {
                         st.push_system_log(format!(
-                            "[警告] 本地 HTTP 服务启动失败 ({HTTP_BIND_ADDR}): {e}"
+                            "[警告] 本地 HTTP 服务启动失败 ({bind_addr}): {e}"
                         ));
                     }
                     return;
@@ -133,11 +161,13 @@ pub fn spawn_http_server(shared: AppShared, cmd_tx: Sender<WorkerCommand>) {
             };
 
             if let Ok(mut st) = shared.write() {
-                st.push_system_log(format!("[系统] 本地 HTTP API 已就绪: http://{HTTP_BIND_ADDR}"));
+                st.push_system_log(format!(
+                    "[系统] 本地 HTTP / MCP API 已就绪: http://{bind_addr}"
+                ));
             }
 
             for request in server.incoming_requests() {
-                handle_request(request, &shared, &cmd_tx);
+                handle_request(request, &shared, &cmd_tx, &bind_addr);
             }
         })
         .expect("failed to spawn http-server thread");
@@ -175,19 +205,11 @@ fn send_error(request: Request, status: u16, msg: impl Into<String>) {
     );
 }
 
-fn exe_dir() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
 fn snapshot_target_path(filename: &str) -> PathBuf {
     exe_dir().join(filename)
 }
 
-fn clean_abs_path(path: PathBuf) -> String {
+pub fn clean_abs_path(path: PathBuf) -> String {
     path.canonicalize()
         .unwrap_or(path)
         .to_string_lossy()
@@ -195,7 +217,11 @@ fn clean_abs_path(path: PathBuf) -> String {
         .to_owned()
 }
 
-fn frame_to_jpeg(frame: &FrameData, grid: bool, grid_step: Option<u32>) -> Result<Vec<u8>, String> {
+pub fn frame_to_jpeg(
+    frame: &FrameData,
+    grid: bool,
+    grid_step: Option<u32>,
+) -> Result<Vec<u8>, String> {
     if grid {
         let gridded = draw_grid_overlay(&frame.rgb, frame.width, frame.height, grid_step);
         encode_rgb_to_jpeg(&gridded, frame.width, frame.height, 88)
@@ -204,7 +230,7 @@ fn frame_to_jpeg(frame: &FrameData, grid: bool, grid_step: Option<u32>) -> Resul
     }
 }
 
-fn save_frame_snapshot(
+pub fn save_frame_snapshot(
     frame: &FrameData,
     grid: bool,
     grid_step: Option<u32>,
@@ -215,6 +241,50 @@ fn save_frame_snapshot(
     Ok(clean_abs_path(target))
 }
 
+pub fn save_mask_snapshot(jpeg: &[u8]) -> Result<String, String> {
+    let target = snapshot_target_path("openmv_mask.jpg");
+    std::fs::write(&target, jpeg).map_err(|e| format!("failed to save mask: {e}"))?;
+    Ok(clean_abs_path(target))
+}
+
+pub fn save_burst_capture(
+    shared: &AppShared,
+    count: usize,
+    interval_ms: u64,
+    grid: bool,
+    grid_step: Option<u32>,
+) -> Result<(usize, u32, u32, String, Vec<u8>), String> {
+    let start = Instant::now();
+    let mut captured: Vec<(Arc<FrameData>, u64)> = Vec::with_capacity(count);
+    for i in 0..count {
+        if i > 0 {
+            std::thread::sleep(Duration::from_millis(interval_ms));
+        }
+        if let Some(f) = shared.read().ok().and_then(|st| st.frame.clone()) {
+            captured.push((f, start.elapsed().as_millis() as u64));
+        }
+    }
+    if captured.is_empty() {
+        return Err("no frames available for burst".to_owned());
+    }
+    let refs: Vec<(&FrameData, u64)> = captured.iter().map(|(f, t)| (f.as_ref(), *t)).collect();
+    let (bw, bh, rgb) = stitch_horizontal_burst(&refs, grid, grid_step)?;
+    let jpeg = encode_rgb_to_jpeg(&rgb, bw, bh, 85)?;
+    let target = snapshot_target_path("openmv_burst.jpg");
+    std::fs::write(&target, &jpeg).map_err(|e| format!("failed to save burst image: {e}"))?;
+    Ok((captured.len(), bw, bh, clean_abs_path(target), jpeg))
+}
+
+pub fn create_dataset_session_dir() -> Result<PathBuf, String> {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let dir = exe_dir().join("dataset").join(format!("session_{ts}"));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("failed to create dataset dir: {e}"))?;
+    Ok(dir)
+}
+
 fn query_bool(query: &HashMap<String, String>, key: &str) -> bool {
     matches!(
         query.get(key).map(|s| s.as_str()),
@@ -222,7 +292,7 @@ fn query_bool(query: &HashMap<String, String>, key: &str) -> bool {
     )
 }
 
-fn list_serial_ports_dto() -> Vec<PortInfoDto> {
+pub fn list_serial_ports_dto() -> Vec<PortInfoDto> {
     let mut list = Vec::new();
     if let Ok(ports) = serialport::available_ports() {
         for p in ports {
@@ -255,95 +325,6 @@ fn list_serial_ports_dto() -> Vec<PortInfoDto> {
     list
 }
 
-fn api_manifest_json() -> serde_json::Value {
-    serde_json::json!({
-        "name": "openmv-lite",
-        "base_url": format!("http://{HTTP_BIND_ADDR}"),
-        "endpoints": [
-            {
-                "method": "GET",
-                "path": "/",
-                "desc": "Self-describing API manifest (also available at GET /api)"
-            },
-            {
-                "method": "GET",
-                "path": "/ports",
-                "desc": "List available serial ports (OpenMV VIDs prioritized)"
-            },
-            {
-                "method": "POST",
-                "path": "/connect",
-                "query": "port=COM8 (optional, auto-picks OpenMV if omitted), baud=921600",
-                "desc": "Connect to OpenMV camera and wait briefly for handshake"
-            },
-            {
-                "method": "GET",
-                "path": "/status",
-                "desc": "Return connected, port, fps, width, height, roi_lab, log_cursor, recent 50 logs"
-            },
-            {
-                "method": "GET",
-                "path": "/logs",
-                "query": "since=<log_cursor>",
-                "desc": "Return incremental logs pushed after cursor"
-            },
-            {
-                "method": "POST",
-                "path": "/logs/clear",
-                "desc": "Clear log ring buffer and return current log_cursor"
-            },
-            {
-                "method": "GET",
-                "path": "/frame.jpg",
-                "query": "grid=1 (optional pixel coordinate grid), step=40",
-                "desc": "Return latest frame as JPEG bytes (404 if none)"
-            },
-            {
-                "method": "POST",
-                "path": "/snapshot",
-                "query": "grid=1 (optional pixel coordinate grid), step=40",
-                "desc": "Save latest frame to <exe_dir>/openmv_latest.jpg and return absolute path"
-            },
-            {
-                "method": "POST",
-                "path": "/burst",
-                "query": "count=3 (2..6), interval_ms=300 (50..5000), grid=1",
-                "desc": "Capture multiple frames and stitch horizontally to <exe_dir>/openmv_burst.jpg"
-            },
-            {
-                "method": "GET",
-                "path": "/lab",
-                "query": "x0=..&y0=..&x1=..&y1=.. OR x=..&y=..&w=..&h=.. (optional trim=5)",
-                "desc": "Compute OpenMV LAB thresholds (minmax + 5%-95% robust_tuple + mean/median)"
-            },
-            {
-                "method": "POST",
-                "path": "/run",
-                "body": "UTF-8 Python script",
-                "desc": "Stop current script and execute new Python script"
-            },
-            {
-                "method": "POST",
-                "path": "/run_and_snap",
-                "query": "wait_ms=1000 (100..15000), grid=1, step=40",
-                "body": "UTF-8 Python script",
-                "desc": "One-shot closed loop: push script -> wait -> save openmv_latest.jpg -> return new_logs + fps + path"
-            },
-            {
-                "method": "POST",
-                "path": "/stop",
-                "desc": "Stop running Python script"
-            },
-            {
-                "method": "POST",
-                "path": "/reset",
-                "desc": "Send SYS_RESET to soft-reboot OpenMV (auto-reconnects automatically)"
-            }
-        ],
-        "recommended_ai_loop": "1) POST /connect -> 2) POST /run_and_snap?wait_ms=1000&grid=1 (body=script) -> 3) Read returned image path + new_logs -> 4) GET /lab?x=..&y=..&w=..&h=.. for robust_tuple"
-    })
-}
-
 fn parse_query_params(url: &str) -> (&str, HashMap<String, String>) {
     let mut parts = url.splitn(2, '?');
     let path = parts.next().unwrap_or("/");
@@ -363,7 +344,69 @@ fn parse_query_params(url: &str) -> (&str, HashMap<String, String>) {
     (path, map)
 }
 
-fn handle_request(mut request: Request, shared: &AppShared, cmd_tx: &Sender<WorkerCommand>) {
+fn parse_threshold_from_query(
+    query: &HashMap<String, String>,
+    fallback: Option<LabThreshold>,
+) -> Option<LabThreshold> {
+    let get = |k: &str| query.get(k).and_then(|v| v.parse::<i32>().ok());
+    if let (Some(l_min), Some(l_max), Some(a_min), Some(a_max), Some(b_min), Some(b_max)) = (
+        get("l_min"),
+        get("l_max"),
+        get("a_min"),
+        get("a_max"),
+        get("b_min"),
+        get("b_max"),
+    ) {
+        return Some(LabThreshold {
+            l_min: l_min.clamp(0, 100),
+            l_max: l_max.clamp(0, 100),
+            a_min: a_min.clamp(-128, 127),
+            a_max: a_max.clamp(-128, 127),
+            b_min: b_min.clamp(-128, 127),
+            b_max: b_max.clamp(-128, 127),
+        });
+    }
+    fallback
+}
+
+fn api_manifest_json(bind_addr: &str) -> serde_json::Value {
+    serde_json::json!({
+        "name": "openmv-lite",
+        "version": env!("CARGO_PKG_VERSION"),
+        "base_url": format!("http://{bind_addr}"),
+        "mcp_http_endpoint": format!("http://{bind_addr}/mcp"),
+        "mcp_stdio_command": "openmv-lite.exe --mcp",
+        "endpoints": [
+            { "method": "GET",  "path": "/",              "desc": "Self-describing API manifest (also GET /api)" },
+            { "method": "POST", "path": "/mcp",           "desc": "Native MCP JSON-RPC 2.0 endpoint (10 tools with inline image/jpeg)" },
+            { "method": "GET",  "path": "/ports",         "desc": "List serial ports (OpenMV VIDs prioritized)" },
+            { "method": "POST", "path": "/connect",       "query": "port=COM8, baud=921600", "desc": "Connect to OpenMV" },
+            { "method": "GET",  "path": "/status",        "desc": "Return connected, port, fps, width, height, roi_lab, dataset, log_cursor, logs" },
+            { "method": "GET",  "path": "/logs",          "query": "since=<log_cursor>", "desc": "Return incremental logs" },
+            { "method": "POST", "path": "/logs/clear",    "desc": "Clear log ring buffer" },
+            { "method": "GET",  "path": "/frame.jpg",     "query": "grid=1, step=40", "desc": "Latest frame JPEG" },
+            { "method": "POST", "path": "/snapshot",      "query": "grid=1, step=40", "desc": "Save openmv_latest.jpg and return path" },
+            { "method": "POST", "path": "/burst",         "query": "count=3, interval_ms=300, grid=1", "desc": "Multi-frame horizontal stitch openmv_burst.jpg" },
+            { "method": "GET",  "path": "/lab",           "query": "x=..&y=..&w=..&h=.. OR x0..y1, trim=5", "desc": "Compute LAB minmax + 5%-95% robust_tuple + mean/median" },
+            { "method": "GET",  "path": "/mask.jpg",      "query": "l_min..b_max, overlay=1, grid=1", "desc": "PC-side zero-rerun LAB mask JPEG (headers: X-Hit-Ratio)" },
+            { "method": "POST", "path": "/mask",          "query": "l_min..b_max, overlay=1, grid=1", "desc": "Save openmv_mask.jpg + return hit_ratio & path" },
+            { "method": "POST", "path": "/run",           "body": "UTF-8 Python", "desc": "Stop & execute Python script in RAM" },
+            { "method": "POST", "path": "/run_and_snap",  "query": "wait_ms=1000, grid=1", "body": "UTF-8 Python", "desc": "One-shot closed loop: push -> wait -> snap -> new_logs + fps + path" },
+            { "method": "POST", "path": "/deploy",        "query": "reset=1", "body": "UTF-8 Python", "desc": "Permanently flash script to onboard /main.py" },
+            { "method": "POST", "path": "/stop",          "desc": "Stop running script" },
+            { "method": "POST", "path": "/reset",         "desc": "Send SYS_RESET soft-reboot (auto-reconnects)" },
+            { "method": "POST", "path": "/dataset/start", "query": "interval_ms=300", "desc": "Start automatic vision dataset image capture" },
+            { "method": "POST", "path": "/dataset/stop",  "desc": "Stop dataset image capture" }
+        ]
+    })
+}
+
+fn handle_request(
+    mut request: Request,
+    shared: &AppShared,
+    cmd_tx: &Sender<WorkerCommand>,
+    bind_addr: &str,
+) {
     let full_url = request.url().to_owned();
     let (path, query) = parse_query_params(&full_url);
 
@@ -385,12 +428,26 @@ fn handle_request(mut request: Request, shared: &AppShared, cmd_tx: &Sender<Work
             let _ = request.respond(resp);
         }
 
-        // GET / or GET /api -> self-describing API manifest for AI Agents
         (&Method::Get, "/") | (&Method::Get, "/api") => {
-            send_json(request, 200, &api_manifest_json());
+            send_json(request, 200, &api_manifest_json(bind_addr));
         }
 
-        // GET /ports -> list available serial ports (OpenMV prioritized)
+        // Native Streamable HTTP MCP JSON-RPC 2.0 endpoint
+        (&Method::Post, "/mcp") => {
+            let mut body = String::new();
+            if let Err(e) = request.as_reader().read_to_string(&mut body) {
+                send_error(request, 400, format!("failed to read MCP body: {e}"));
+                return;
+            }
+            match handle_mcp_jsonrpc(&body, shared, cmd_tx) {
+                Some(resp_val) => send_json(request, 200, &resp_val),
+                None => {
+                    let resp = Response::empty(204).with_header(cors_header());
+                    let _ = request.respond(resp);
+                }
+            }
+        }
+
         (&Method::Get, "/ports") => {
             send_json(
                 request,
@@ -402,7 +459,6 @@ fn handle_request(mut request: Request, shared: &AppShared, cmd_tx: &Sender<Work
             );
         }
 
-        // POST /connect?port=COM8&baud=921600 -> connect to specified port or first OpenMV port
         (&Method::Post, "/connect") => {
             let baud_rate = query
                 .get("baud")
@@ -413,11 +469,7 @@ fn handle_request(mut request: Request, shared: &AppShared, cmd_tx: &Sender<Work
                 p.clone()
             } else {
                 let ports = list_serial_ports_dto();
-                match ports
-                    .iter()
-                    .find(|p| p.is_openmv)
-                    .or_else(|| ports.first())
-                {
+                match ports.iter().find(|p| p.is_openmv).or_else(|| ports.first()) {
                     Some(p) => p.port.clone(),
                     None => {
                         send_error(request, 404, "no OpenMV serial port detected");
@@ -434,7 +486,6 @@ fn handle_request(mut request: Request, shared: &AppShared, cmd_tx: &Sender<Work
                 return;
             }
 
-            // Wait up to 1.5s for handshake completion
             let deadline = Instant::now() + Duration::from_millis(1500);
             let mut is_connected = false;
             while Instant::now() < deadline {
@@ -458,7 +509,6 @@ fn handle_request(mut request: Request, shared: &AppShared, cmd_tx: &Sender<Work
             );
         }
 
-        // GET /frame.jpg?grid=1&step=40 -> latest frame JPEG bytes, or 404 if none
         (&Method::Get, "/frame.jpg") => {
             let frame_opt = shared.read().ok().and_then(|st| st.frame.clone());
             let Some(frame) = frame_opt else {
@@ -479,7 +529,6 @@ fn handle_request(mut request: Request, shared: &AppShared, cmd_tx: &Sender<Work
             }
         }
 
-        // GET /status -> JSON with connected, port, fps, width, height, roi_lab, log_cursor, recent 50 logs
         (&Method::Get, "/status") => {
             let status = if let Ok(st) = shared.read() {
                 let (width, height) = st
@@ -494,6 +543,8 @@ fn handle_request(mut request: Request, shared: &AppShared, cmd_tx: &Sender<Work
                     width,
                     height,
                     roi_lab: st.roi_lab,
+                    dataset_active: st.dataset_active,
+                    dataset_count: st.dataset_count,
                     log_cursor: st.total_logs_pushed,
                     logs: st.recent_logs(50),
                 }
@@ -504,7 +555,6 @@ fn handle_request(mut request: Request, shared: &AppShared, cmd_tx: &Sender<Work
             send_json(request, 200, &status);
         }
 
-        // GET /logs?since=<cursor> -> incremental logs since cursor
         (&Method::Get, "/logs") => {
             let since = query
                 .get("since")
@@ -523,7 +573,6 @@ fn handle_request(mut request: Request, shared: &AppShared, cmd_tx: &Sender<Work
             send_json(request, 200, &resp);
         }
 
-        // POST /logs/clear -> clear log ring buffer
         (&Method::Post, "/logs/clear") => {
             let cursor = if let Ok(mut st) = shared.write() {
                 st.clear_logs();
@@ -542,7 +591,6 @@ fn handle_request(mut request: Request, shared: &AppShared, cmd_tx: &Sender<Work
             );
         }
 
-        // POST /run -> plain text Python code -> STOP + EXEC
         (&Method::Post, "/run") => {
             let mut script = String::new();
             if let Err(e) = request.as_reader().read_to_string(&mut script) {
@@ -556,7 +604,23 @@ fn handle_request(mut request: Request, shared: &AppShared, cmd_tx: &Sender<Work
             send_json(request, 200, &OkResponse { ok: true });
         }
 
-        // POST /stop -> USBDBG_SCRIPT_STOP
+        (&Method::Post, "/deploy") => {
+            let mut script = String::new();
+            if let Err(e) = request.as_reader().read_to_string(&mut script) {
+                send_error(request, 400, format!("failed to read request body: {e}"));
+                return;
+            }
+            let reset = query
+                .get("reset")
+                .map(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+                .unwrap_or(true);
+            if let Err(e) = cmd_tx.send(WorkerCommand::DeployScript { script, reset }) {
+                send_error(request, 500, format!("worker channel closed: {e}"));
+                return;
+            }
+            send_json(request, 200, &OkResponse { ok: true });
+        }
+
         (&Method::Post, "/stop") => {
             if let Err(e) = cmd_tx.send(WorkerCommand::StopScript) {
                 send_error(request, 500, format!("worker channel closed: {e}"));
@@ -565,7 +629,14 @@ fn handle_request(mut request: Request, shared: &AppShared, cmd_tx: &Sender<Work
             send_json(request, 200, &OkResponse { ok: true });
         }
 
-        // POST /snapshot?grid=1&step=40 -> save latest frame to <exe_dir>/openmv_latest.jpg
+        (&Method::Post, "/reset") => {
+            if let Err(e) = cmd_tx.send(WorkerCommand::ResetDevice) {
+                send_error(request, 500, format!("worker channel closed: {e}"));
+                return;
+            }
+            send_json(request, 200, &OkResponse { ok: true });
+        }
+
         (&Method::Post, "/snapshot") => {
             let frame_opt = shared.read().ok().and_then(|st| st.frame.clone());
             let Some(frame) = frame_opt else {
@@ -590,7 +661,6 @@ fn handle_request(mut request: Request, shared: &AppShared, cmd_tx: &Sender<Work
             }
         }
 
-        // POST /burst?count=3&interval_ms=300&grid=1 -> capture multi-frame horizontal strip
         (&Method::Post, "/burst") => {
             let count = query
                 .get("count")
@@ -605,68 +675,23 @@ fn handle_request(mut request: Request, shared: &AppShared, cmd_tx: &Sender<Work
             let grid = query_bool(&query, "grid");
             let grid_step = query.get("step").and_then(|v| v.parse::<u32>().ok());
 
-            let start = Instant::now();
-            let mut captured: Vec<(Arc<FrameData>, u64)> = Vec::with_capacity(count);
-            for i in 0..count {
-                if i > 0 {
-                    std::thread::sleep(Duration::from_millis(interval_ms));
-                }
-                if let Some(f) = shared.read().ok().and_then(|st| st.frame.clone()) {
-                    captured.push((f, start.elapsed().as_millis() as u64));
-                }
+            match save_burst_capture(shared, count, interval_ms, grid, grid_step) {
+                Ok((captured, bw, bh, path, _)) => send_json(
+                    request,
+                    200,
+                    &BurstResponse {
+                        ok: true,
+                        count: captured,
+                        width: bw,
+                        height: bh,
+                        grid,
+                        path,
+                    },
+                ),
+                Err(e) => send_error(request, 404, e),
             }
-
-            if captured.is_empty() {
-                send_error(request, 404, "no frames available for burst");
-                return;
-            }
-
-            let refs: Vec<(&FrameData, u64)> =
-                captured.iter().map(|(f, t)| (f.as_ref(), *t)).collect();
-            let (bw, bh, rgb) = match stitch_horizontal_burst(&refs, grid, grid_step) {
-                Ok(v) => v,
-                Err(e) => {
-                    send_error(request, 500, e);
-                    return;
-                }
-            };
-            let jpeg = match encode_rgb_to_jpeg(&rgb, bw, bh, 85) {
-                Ok(b) => b,
-                Err(e) => {
-                    send_error(request, 500, e);
-                    return;
-                }
-            };
-            let target = snapshot_target_path("openmv_burst.jpg");
-            if let Err(e) = std::fs::write(&target, &jpeg) {
-                send_error(request, 500, format!("failed to save burst image: {e}"));
-                return;
-            }
-
-            send_json(
-                request,
-                200,
-                &BurstResponse {
-                    ok: true,
-                    count: captured.len(),
-                    width: bw,
-                    height: bh,
-                    grid,
-                    path: clean_abs_path(target),
-                },
-            );
         }
 
-        // POST /reset -> send SYS_RESET to reboot OpenMV (auto-reconnect will re-attach)
-        (&Method::Post, "/reset") => {
-            if let Err(e) = cmd_tx.send(WorkerCommand::ResetDevice) {
-                send_error(request, 500, format!("worker channel closed: {e}"));
-                return;
-            }
-            send_json(request, 200, &OkResponse { ok: true });
-        }
-
-        // POST /run_and_snap?wait_ms=1000&grid=1 -> push script, wait, snapshot frame, return new_logs+path
         (&Method::Post, "/run_and_snap") => {
             let mut script = String::new();
             if let Err(e) = request.as_reader().read_to_string(&mut script) {
@@ -741,7 +766,6 @@ fn handle_request(mut request: Request, shared: &AppShared, cmd_tx: &Sender<Work
             );
         }
 
-        // GET /lab?x0=..&y0=..&x1=..&y1=..  OR  GET /lab?x=..&y=..&w=..&h=..  (optional &trim=5)
         (&Method::Get, "/lab") => {
             let frame_opt = shared.read().ok().and_then(|st| st.frame.clone());
             let Some(frame) = frame_opt else {
@@ -760,15 +784,19 @@ fn handle_request(mut request: Request, shared: &AppShared, cmd_tx: &Sender<Work
             let (x0, y0, x1, y1) = if let (Some(x), Some(y), Some(w), Some(h)) =
                 (parse_u32("x"), parse_u32("y"), parse_u32("w"), parse_u32("h"))
             {
-                let x_end = x.saturating_add(w.saturating_sub(1));
-                let y_end = y.saturating_add(h.saturating_sub(1));
-                (x, y, x_end, y_end)
+                (
+                    x,
+                    y,
+                    x.saturating_add(w.saturating_sub(1)),
+                    y.saturating_add(h.saturating_sub(1)),
+                )
             } else {
-                let x0 = parse_u32("x0").unwrap_or(0);
-                let y0 = parse_u32("y0").unwrap_or(0);
-                let x1 = parse_u32("x1").unwrap_or(frame.width - 1);
-                let y1 = parse_u32("y1").unwrap_or(frame.height - 1);
-                (x0, y0, x1, y1)
+                (
+                    parse_u32("x0").unwrap_or(0),
+                    parse_u32("y0").unwrap_or(0),
+                    parse_u32("x1").unwrap_or(frame.width - 1),
+                    parse_u32("y1").unwrap_or(frame.height - 1),
+                )
             };
 
             let trim_pct = query
@@ -798,6 +826,155 @@ fn handle_request(mut request: Request, shared: &AppShared, cmd_tx: &Sender<Work
                     width: frame.width,
                     height: frame.height,
                     stats,
+                },
+            );
+        }
+
+        // PC-side zero-rerun LAB mask preview (JPEG binary or JSON+saved file)
+        (&Method::Get, "/mask.jpg") | (&Method::Post, "/mask") => {
+            let (frame_opt, ui_lab) = match shared.read() {
+                Ok(st) => (st.frame.clone(), st.roi_lab),
+                Err(_) => {
+                    send_error(request, 500, "state lock poisoned");
+                    return;
+                }
+            };
+            let Some(frame) = frame_opt else {
+                send_error(request, 404, "no frame available");
+                return;
+            };
+            let Some(thr) = parse_threshold_from_query(&query, ui_lab) else {
+                send_error(
+                    request,
+                    400,
+                    "provide l_min,l_max,a_min,a_max,b_min,b_max query params (or drag an ROI in UI)",
+                );
+                return;
+            };
+
+            let overlay = query_bool(&query, "overlay");
+            let grid = query_bool(&query, "grid");
+            let grid_step = query.get("step").and_then(|v| v.parse::<u32>().ok());
+            let (mut mask_rgb, hit_pixels, hit_ratio) =
+                compute_lab_mask(&frame.rgb, frame.width, frame.height, thr, overlay);
+            if grid {
+                mask_rgb = draw_grid_overlay(&mask_rgb, frame.width, frame.height, grid_step);
+            }
+            let jpeg = match encode_rgb_to_jpeg(&mask_rgb, frame.width, frame.height, 85) {
+                Ok(b) => b,
+                Err(e) => {
+                    send_error(request, 500, e);
+                    return;
+                }
+            };
+
+            if *request.method() == Method::Get {
+                let ratio_hdr = Header::from_bytes(
+                    &b"X-Hit-Ratio"[..],
+                    format!("{:.4}", hit_ratio).as_bytes(),
+                )
+                .unwrap();
+                let pixels_hdr = Header::from_bytes(
+                    &b"X-Hit-Pixels"[..],
+                    hit_pixels.to_string().as_bytes(),
+                )
+                .unwrap();
+                let resp = Response::from_data(jpeg)
+                    .with_status_code(StatusCode(200))
+                    .with_header(jpeg_header())
+                    .with_header(cors_header())
+                    .with_header(ratio_hdr)
+                    .with_header(pixels_hdr);
+                let _ = request.respond(resp);
+            } else {
+                let path = match save_mask_snapshot(&jpeg) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        send_error(request, 500, e);
+                        return;
+                    }
+                };
+                send_json(
+                    request,
+                    200,
+                    &MaskResponse {
+                        ok: true,
+                        width: frame.width,
+                        height: frame.height,
+                        tuple: thr.to_openmv_tuple(),
+                        threshold: thr,
+                        hit_pixels,
+                        total_pixels: frame.width as usize * frame.height as usize,
+                        hit_ratio: (hit_ratio * 10000.0).round() / 10000.0,
+                        overlay,
+                        grid,
+                        path,
+                    },
+                );
+            }
+        }
+
+        // Vision dataset automatic capture control
+        (&Method::Post, "/dataset/start") => {
+            let interval_ms = query
+                .get("interval_ms")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(300)
+                .clamp(50, 10_000);
+            let dir = match create_dataset_session_dir() {
+                Ok(d) => d,
+                Err(e) => {
+                    send_error(request, 500, e);
+                    return;
+                }
+            };
+            let dir_str = clean_abs_path(dir.clone());
+            if let Ok(mut st) = shared.write() {
+                st.dataset_active = true;
+                st.dataset_dir = Some(dir);
+                st.dataset_count = 0;
+                st.dataset_interval_ms = interval_ms;
+                st.push_system_log(format!(
+                    "[数据集] 开始自动采集 (每 {interval_ms}ms) -> {dir_str}"
+                ));
+            }
+            send_json(
+                request,
+                200,
+                &DatasetResponse {
+                    ok: true,
+                    active: true,
+                    dir: Some(dir_str),
+                    count: 0,
+                    interval_ms,
+                },
+            );
+        }
+
+        (&Method::Post, "/dataset/stop") => {
+            let (dir_str, count, interval_ms) = match shared.write() {
+                Ok(mut st) => {
+                    st.dataset_active = false;
+                    let d = st.dataset_dir.clone().map(clean_abs_path);
+                    let c = st.dataset_count;
+                    let iv = st.dataset_interval_ms;
+                    st.push_system_log(format!("[数据集] 已停止采集，共保存 {c} 张样本"));
+                    (d, c, iv)
+                }
+                Err(_) => {
+                    send_error(request, 500, "state lock poisoned");
+                    return;
+                }
+            };
+            send_json(
+                request,
+                200,
+                &DatasetResponse {
+                    ok: true,
+                    active: false,
+                    dir: dir_str,
+                    count,
+                    interval_ms,
                 },
             );
         }

@@ -2,6 +2,7 @@ use image::codecs::jpeg::JpegEncoder;
 use image::ExtendedColorType;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 pub const MAX_LOG_LINES: usize = 300;
@@ -61,6 +62,7 @@ pub enum WorkerCommand {
     Connect { port_name: String, baud_rate: u32 },
     Disconnect,
     ExecScript { script: String },
+    DeployScript { script: String, reset: bool },
     StopScript,
     ResetDevice,
     SetAutoReconnect(bool),
@@ -77,6 +79,11 @@ pub struct SharedState {
     pub log_version: u64,
     pub total_logs_pushed: u64,
     pub roi_lab: Option<LabThreshold>,
+    /// Vision dataset capture state (shared between UI and HTTP API).
+    pub dataset_active: bool,
+    pub dataset_dir: Option<PathBuf>,
+    pub dataset_count: u64,
+    pub dataset_interval_ms: u64,
     /// Accumulates partial log text until a newline arrives.
     pending_log_line: String,
 }
@@ -93,6 +100,10 @@ impl Default for SharedState {
             log_version: 0,
             total_logs_pushed: 0,
             roi_lab: None,
+            dataset_active: false,
+            dataset_dir: None,
+            dataset_count: 0,
+            dataset_interval_ms: 300,
             pending_log_line: String::new(),
         }
     }

@@ -1,5 +1,6 @@
 use crate::protocol_v2::ProtocolV2Client;
 use crate::state::{AppShared, FrameData, WorkerCommand};
+use crate::util::build_flash_deploy_script;
 use eframe::egui;
 use image::ImageFormat;
 use serialport::{ClearBuffer, SerialPort, SerialPortType};
@@ -760,6 +761,36 @@ fn handle_command(
                 }
             } else if let Ok(mut st) = shared.write() {
                 st.push_system_log("[提示] 未连接设备，无法停止脚本");
+            }
+            egui_ctx.request_repaint();
+        }
+        WorkerCommand::DeployScript { script, reset } => {
+            if let Some(dev) = client.as_mut() {
+                let deployer = build_flash_deploy_script(&script, reset);
+                match dev.script_exec(&deployer) {
+                    Ok(()) => {
+                        ctx.consecutive_timeouts = 0;
+                        if let Ok(mut st) = shared.write() {
+                            st.push_system_log(format!(
+                                "[系统] 正在将脚本写入板载 Flash /main.py ({} 字节{})...",
+                                script.len(),
+                                if reset { ", 写入后自动复位" } else { "" }
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        ctx.last_reconnect_attempt = Instant::now();
+                        disconnect_and_reset(
+                            client,
+                            shared,
+                            format!("烧录 main.py 失败，已断开连接 ({e})"),
+                            ctx.want_connected && ctx.auto_reconnect,
+                            egui_ctx,
+                        );
+                    }
+                }
+            } else if let Ok(mut st) = shared.write() {
+                st.push_system_log("[提示] 未连接设备，无法写入板载 main.py");
             }
             egui_ctx.request_repaint();
         }

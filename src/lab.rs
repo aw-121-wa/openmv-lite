@@ -299,6 +299,58 @@ pub fn compute_pixel_roi_lab_stats(
     })
 }
 
+/// Compute a PC-side LAB threshold mask without re-running any OpenMV script.
+/// - `overlay == false`: binary black/white mask (`255` for hit, `0` for miss).
+/// - `overlay == true`: highlights matching pixels in vibrant neon green over dimmed original pixels.
+/// Returns `(rgb_bytes, hit_pixels, hit_ratio)`.
+pub fn compute_lab_mask(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    thr: LabThreshold,
+    overlay: bool,
+) -> (Vec<u8>, usize, f32) {
+    let total = (width as usize).saturating_mul(height as usize);
+    let mut out = vec![0u8; total * 3];
+    if total == 0 || rgb.len() < total * 3 {
+        return (out, 0, 0.0);
+    }
+
+    let mut hits: usize = 0;
+    for i in 0..total {
+        let idx = i * 3;
+        let r = rgb[idx];
+        let g = rgb[idx + 1];
+        let b = rgb[idx + 2];
+        let (l, a, bv) = rgb_to_openmv_lab(r, g, b);
+        let matched = l >= thr.l_min
+            && l <= thr.l_max
+            && a >= thr.a_min
+            && a <= thr.a_max
+            && bv >= thr.b_min
+            && bv <= thr.b_max;
+        if matched {
+            hits += 1;
+            if overlay {
+                out[idx] = (r as u16 / 3 + 40).min(255) as u8;
+                out[idx + 1] = (g as u16 / 3 + 175).min(255) as u8;
+                out[idx + 2] = (b as u16 / 3 + 90).min(255) as u8;
+            } else {
+                out[idx] = 255;
+                out[idx + 1] = 255;
+                out[idx + 2] = 255;
+            }
+        } else if overlay {
+            out[idx] = r / 3;
+            out[idx + 1] = g / 3;
+            out[idx + 2] = b / 3;
+        }
+    }
+
+    let ratio = hits as f32 / total as f32;
+    (out, hits, ratio)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,5 +378,24 @@ mod tests {
         assert_eq!(stats.lab.l_max, 100);
         assert_eq!(stats.median, [0, 0, 0]);
         assert_eq!(stats.robust_lab.l_min, 0);
+
+        let (mask, hits, ratio) = compute_lab_mask(
+            &rgb,
+            10,
+            1,
+            LabThreshold {
+                l_min: 90,
+                l_max: 100,
+                a_min: -10,
+                a_max: 10,
+                b_min: -10,
+                b_max: 10,
+            },
+            false,
+        );
+        assert_eq!(hits, 1);
+        assert!((ratio - 0.1).abs() < 1e-4);
+        assert_eq!(&mask[0..3], &[255, 255, 255]);
+        assert_eq!(&mask[3..6], &[0, 0, 0]);
     }
 }
