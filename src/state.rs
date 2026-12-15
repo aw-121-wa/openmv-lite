@@ -1,14 +1,55 @@
+use crate::util::matches_pipe_pattern;
 use image::codecs::jpeg::JpegEncoder;
 use image::ExtendedColorType;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const MAX_LOG_LINES: usize = 300;
-pub const MAX_HISTORY_FRAMES: usize = 120;
+pub const MAX_LOG_LINES: usize = 500;
+pub const MAX_HISTORY_FRAMES: usize = 240;
+pub const MAX_TRIGGERED_FRAMES: usize = 12;
 pub const MAX_PLOT_POINTS: usize = 300;
 pub const MAX_PLOT_CHANNELS: usize = 6;
+
+/// Current Unix epoch milliseconds (zero external crate deps).
+pub fn now_ts_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Format epoch ms into `HH:MM:SS.mmm` (UTC+8 local display offset for readable logs).
+pub fn format_ts_hms_ms(ts_ms: u64) -> String {
+    let total_secs = (ts_ms / 1000).wrapping_add(8 * 3600);
+    let ms = ts_ms % 1000;
+    let h = (total_secs / 3600) % 24;
+    let m = (total_secs / 60) % 60;
+    let s = total_secs % 60;
+    format!("{h:02}:{m:02}:{s:02}.{ms:03}")
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LogEntry {
+    pub cursor: u64,
+    pub ts_ms: u64,
+    pub ts: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct TriggeredCapture {
+    pub id: u64,
+    pub ts_ms: u64,
+    pub ts: String,
+    pub matched_line: String,
+    pub frame: Arc<FrameData>,
+    pub recent_logs: Vec<String>,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CachedPortInfo {
@@ -52,9 +93,38 @@ pub struct FrameData {
     pub jpeg: Option<Vec<u8>>,
     /// Monotonically increasing frame sequence number.
     pub seq: u64,
+    /// Host-side capture timestamp in Unix epoch milliseconds.
+    pub ts_ms: u64,
+    /// Log cursor at the moment this frame arrived (for replay-to-log sync).
+    pub log_cursor: u64,
 }
 
 impl FrameData {
+    /// Fast sampled mean luma (0..=255) for snapshot/trigger context without full-frame overhead.
+    pub fn mean_luma(&self) -> f32 {
+        let total = (self.width as usize).saturating_mul(self.height as usize);
+        if total == 0 || self.rgb.len() < total * 3 {
+            return 0.0;
+        }
+        let step = (total / 1024).max(1);
+        let mut sum = 0.0f64;
+        let mut cnt = 0usize;
+        let mut i = 0usize;
+        while i < total {
+            let idx = i * 3;
+            sum += 0.2126 * self.rgb[idx] as f64
+                + 0.7152 * self.rgb[idx + 1] as f64
+                + 0.0722 * self.rgb[idx + 2] as f64;
+            cnt += 1;
+            i += step;
+        }
+        if cnt == 0 {
+            0.0
+        } else {
+            ((sum / cnt as f64) * 10.0).round() as f32 / 10.0
+        }
+    }
+
     /// Returns cached JPEG bytes if available, otherwise encodes `self.rgb` as JPEG on demand.
     pub fn to_jpeg_bytes(&self) -> Result<Vec<u8>, String> {
         if let Some(ref bytes) = self.jpeg {
@@ -79,6 +149,8 @@ pub enum WorkerCommand {
     StopScript,
     ResetDevice,
     EnterBootloader,
+    Reconnect { rerun_last: bool },
+    SetFbEnabled(bool),
     SetAutoReconnect(bool),
 }
 
@@ -103,8 +175,21 @@ pub struct SharedState {
     pub plot_series: Vec<(String, VecDeque<f32>)>,
     pub plot_paused: bool,
     pub logs: VecDeque<String>,
+    pub log_entries: VecDeque<LogEntry>,
     pub log_version: u64,
     pub total_logs_pushed: u64,
+    /// Optional log-to-disk recording path (enabled via `POST /logs/record`).
+    pub log_record_path: Option<PathBuf>,
+    pub log_record_lines: u64,
+    /// Event-triggered frame capture (matches device logs against pipe pattern).
+    pub trigger_pattern: Option<String>,
+    pub triggered_frames: VecDeque<TriggeredCapture>,
+    pub next_trigger_id: u64,
+    pub last_trigger_ms: u64,
+    /// Framebuffer streaming toggle (`false` = logs-only mode to measure true offline FPS).
+    pub fb_enabled: bool,
+    /// Last executed RAM script (for optional auto-rerun on `/reconnect`).
+    pub last_exec_script: Option<String>,
     pub roi_lab: Option<LabThreshold>,
     /// Shared built-in Python editor buffer for bidirectional human + AI editing.
     pub editor_code: String,
@@ -140,8 +225,17 @@ impl Default for SharedState {
             plot_series: Vec::new(),
             plot_paused: false,
             logs: VecDeque::with_capacity(MAX_LOG_LINES),
+            log_entries: VecDeque::with_capacity(MAX_LOG_LINES),
             log_version: 0,
             total_logs_pushed: 0,
+            log_record_path: None,
+            log_record_lines: 0,
+            trigger_pattern: None,
+            triggered_frames: VecDeque::with_capacity(MAX_TRIGGERED_FRAMES),
+            next_trigger_id: 1,
+            last_trigger_ms: 0,
+            fb_enabled: true,
+            last_exec_script: None,
             roi_lab: None,
             editor_code: String::new(),
             editor_file: None,
@@ -197,6 +291,7 @@ impl SharedState {
 
     pub fn clear_logs(&mut self) {
         self.logs.clear();
+        self.log_entries.clear();
         self.pending_log_line.clear();
         self.log_version = self.log_version.wrapping_add(1);
     }
@@ -254,13 +349,72 @@ impl SharedState {
         self.logs.iter().skip(start).cloned().collect()
     }
 
+    /// Returns timestamped log entries strictly after `since_cursor`.
+    pub fn log_entries_since(&self, since_cursor: u64) -> Vec<LogEntry> {
+        self.log_entries
+            .iter()
+            .filter(|e| e.cursor > since_cursor)
+            .cloned()
+            .collect()
+    }
+
     fn push_line_internal(&mut self, line: String) {
         self.ingest_plot_line(&line);
+        let ts_ms = now_ts_ms();
+        let ts = format_ts_hms_ms(ts_ms);
+        let next_cursor = self.total_logs_pushed.saturating_add(1);
+
+        // Append to disk log file if recording is active
+        if let Some(ref rec_path) = self.log_record_path {
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(rec_path) {
+                if writeln!(f, "[{ts}] {line}").is_ok() {
+                    self.log_record_lines = self.log_record_lines.saturating_add(1);
+                }
+            }
+        }
+
+        // Event-triggered frame capture (skip system lines & debounce 300ms)
+        if !line.starts_with('[') && !line.contains("<<OMVFS_") {
+            if let Some(ref pat) = self.trigger_pattern {
+                if matches_pipe_pattern(&line, pat)
+                    && ts_ms.saturating_sub(self.last_trigger_ms) >= 300
+                {
+                    if let Some(ref frame) = self.frame {
+                        let mut recent = self.recent_logs(4);
+                        recent.push(format!("[{ts}] {line}"));
+                        if self.triggered_frames.len() >= MAX_TRIGGERED_FRAMES {
+                            self.triggered_frames.pop_front();
+                        }
+                        let id = self.next_trigger_id;
+                        self.next_trigger_id = self.next_trigger_id.saturating_add(1);
+                        self.last_trigger_ms = ts_ms;
+                        self.triggered_frames.push_back(TriggeredCapture {
+                            id,
+                            ts_ms,
+                            ts: ts.clone(),
+                            matched_line: line.clone(),
+                            frame: Arc::clone(frame),
+                            recent_logs: recent,
+                        });
+                    }
+                }
+            }
+        }
+
         if self.logs.len() >= MAX_LOG_LINES {
             self.logs.pop_front();
         }
-        self.logs.push_back(line);
-        self.total_logs_pushed = self.total_logs_pushed.saturating_add(1);
+        if self.log_entries.len() >= MAX_LOG_LINES {
+            self.log_entries.pop_front();
+        }
+        self.logs.push_back(line.clone());
+        self.log_entries.push_back(LogEntry {
+            cursor: next_cursor,
+            ts_ms,
+            ts,
+            text: line,
+        });
+        self.total_logs_pushed = next_cursor;
         self.log_version = self.log_version.wrapping_add(1);
     }
 }

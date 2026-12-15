@@ -104,7 +104,7 @@ pub struct OpenMvApp {
     mask_blob_count: usize,
     mask_noise_count: usize,
 
-    // Mouse ROI drag (left=target green, Shift+left=background red), LAB picker & hover pixel microscope
+    // Mouse ROI drag (left=target green, Shift+left=background red), LAB picker, crosshair & hover pixel microscope
     roi: Option<NormalizedRoi>,
     bg_rois: Vec<NormalizedRoi>,
     dragging_roi: bool,
@@ -112,6 +112,8 @@ pub struct OpenMvApp {
     robust_lab_mode: bool,
     manual_lab_override: bool,
     roi_lab: Option<LabThreshold>,
+    target_px: Option<(u32, u32)>,
+    release_strip_debug: bool,
     copy_feedback_until: Option<Instant>,
     hover_pixel: Option<HoverPixelInfo>,
 
@@ -193,6 +195,8 @@ impl OpenMvApp {
             robust_lab_mode: true,
             manual_lab_override: false,
             roi_lab: None,
+            target_px: None,
+            release_strip_debug: true,
             copy_feedback_until: None,
             hover_pixel: None,
             recorder: None,
@@ -364,8 +368,36 @@ impl OpenMvApp {
             }
             return;
         }
+        let mut script = self.code_buffer.clone();
+        if self.release_strip_debug {
+            let mut patched = false;
+            let mut out = String::with_capacity(script.len());
+            for line in script.lines() {
+                let t = line.trim_start();
+                if t.starts_with("DRAW_OVERLAY = True") || t.starts_with("DRAW_OVERLAY=True") {
+                    let indent = &line[..line.len() - t.len()];
+                    out.push_str(indent);
+                    out.push_str("DRAW_OVERLAY = False  # auto-disabled on Flash deploy\n");
+                    patched = true;
+                } else if t.starts_with("DEBUG = True") || t.starts_with("DEBUG=True") {
+                    let indent = &line[..line.len() - t.len()];
+                    out.push_str(indent);
+                    out.push_str("DEBUG = False  # auto-disabled on Flash deploy\n");
+                    patched = true;
+                } else {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+            if patched {
+                script = out;
+                if let Ok(mut st) = self.shared.write() {
+                    st.push_system_log("[正式版隔离] 已自动关闭烧录脚本中的 DRAW_OVERLAY / DEBUG 调试开关（RAM 调试不受影响）");
+                }
+            }
+        }
         let _ = self.cmd_tx.send(WorkerCommand::DeployScript {
-            script: self.code_buffer.clone(),
+            script,
             reset: true,
         });
     }
@@ -575,6 +607,7 @@ impl OpenMvApp {
     fn clear_roi(&mut self) {
         self.roi = None;
         self.bg_rois.clear();
+        self.target_px = None;
         self.dragging_roi = false;
         self.dragging_bg_roi = false;
         self.manual_lab_override = false;
@@ -957,9 +990,12 @@ impl eframe::App for OpenMvApp {
             status_msg,
             live_frame,
             logs,
+            log_entries,
             dataset_active,
             dataset_count,
             dfu_busy,
+            fb_enabled,
+            log_recording,
         ) = match self.shared.read() {
             Ok(st) => (
                 st.connected,
@@ -968,9 +1004,12 @@ impl eframe::App for OpenMvApp {
                 st.status_message.clone(),
                 st.frame.clone(),
                 st.logs.clone(),
+                st.log_entries.clone(),
                 st.dataset_active,
                 st.dataset_count,
                 st.dfu_busy,
+                st.fb_enabled,
+                st.log_record_path.is_some(),
             ),
             Err(_) => (
                 false,
@@ -979,8 +1018,11 @@ impl eframe::App for OpenMvApp {
                 "状态锁异常".to_owned(),
                 None,
                 Default::default(),
+                Default::default(),
                 false,
                 0,
+                false,
+                true,
                 false,
             ),
         };
@@ -1002,6 +1044,18 @@ impl eframe::App for OpenMvApp {
         // Spacebar toggles freeze-frame (Black-Box Time Machine) when not typing in the editor
         if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Space)) {
             self.toggle_freeze(live_frame.as_ref());
+        }
+        // Left/Right arrow keys step frame-by-frame during frozen replay
+        if !ctx.wants_keyboard_input() && self.frozen_frame.is_some() && self.replay_frames.len() > 1 {
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) && self.replay_idx > 0 {
+                self.replay_idx -= 1;
+                self.frozen_frame = Some(Arc::clone(&self.replay_frames[self.replay_idx]));
+            } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight))
+                && self.replay_idx + 1 < self.replay_frames.len()
+            {
+                self.replay_idx += 1;
+                self.frozen_frame = Some(Arc::clone(&self.replay_frames[self.replay_idx]));
+            }
         }
 
         if self.recorder.is_some() {
@@ -1318,10 +1372,29 @@ impl eframe::App for OpenMvApp {
 
                     if ui
                         .add_enabled(connected, egui::Button::new("写入 main.py"))
-                        .on_hover_text("将当前代码永久写入板载 Flash /main.py 并软复位（脱机上电即跑）")
+                        .on_hover_text("将当前代码永久写入板载 Flash /main.py 并软复位（勾选[烧录关画框]时自动将 DRAW_OVERLAY/DEBUG 设为 False）")
                         .clicked()
                     {
                         self.deploy_current_script();
+                    }
+
+                    ui.checkbox(&mut self.release_strip_debug, "烧录关画框")
+                        .on_hover_text("正式写入 /main.py 时自动把 DRAW_OVERLAY=True / DEBUG=True 改为 False，RAM 调试不受影响");
+
+                    let stream_btn = if fb_enabled {
+                        egui::Button::new("仅看日志")
+                    } else {
+                        egui::Button::new(
+                            egui::RichText::new("▶ 恢复图传").color(egui::Color32::WHITE),
+                        )
+                        .fill(egui::Color32::from_rgb(190, 125, 35))
+                    };
+                    if ui
+                        .add_enabled(connected, stream_btn)
+                        .on_hover_text("暂停 USB 画面预览传输，在插着 USB 时查看接近脱机的真实高帧率")
+                        .clicked()
+                    {
+                        let _ = self.cmd_tx.send(WorkerCommand::SetFbEnabled(!fb_enabled));
                     }
 
                     if ui
@@ -1578,9 +1651,44 @@ impl eframe::App for OpenMvApp {
                                     st.clear_plot();
                                 }
                             }
-                        } else if ui.button("清空").clicked() {
-                            if let Ok(mut st) = self.shared.write() {
-                                st.clear_logs();
+                        } else {
+                            let log_rec_btn = if log_recording {
+                                egui::Button::new(
+                                    egui::RichText::new("■ 停录日志").color(egui::Color32::WHITE),
+                                )
+                                .fill(egui::Color32::from_rgb(185, 65, 65))
+                            } else {
+                                egui::Button::new("录日志")
+                            };
+                            if ui
+                                .add(log_rec_btn)
+                                .on_hover_text("将带毫秒时间戳的串口日志实时落盘到 logs/ 目录")
+                                .clicked()
+                            {
+                                if let Ok(mut st) = self.shared.write() {
+                                    if st.log_record_path.is_some() {
+                                        let c = st.log_record_lines;
+                                        st.log_record_path = None;
+                                        st.push_system_log(format!("[日志录盘] 已停止，共写入 {c} 行"));
+                                    } else {
+                                        let dir = exe_dir().join("logs");
+                                        let _ = std::fs::create_dir_all(&dir);
+                                        let ts = SystemTime::now()
+                                            .duration_since(UNIX_EPOCH)
+                                            .map(|d| d.as_secs())
+                                            .unwrap_or(0);
+                                        let p = dir.join(format!("openmv_{ts}.log"));
+                                        let ps = clean_abs_path(p.clone());
+                                        st.log_record_path = Some(p);
+                                        st.log_record_lines = 0;
+                                        st.push_system_log(format!("[日志录盘] 开始记录 -> {ps}"));
+                                    }
+                                }
+                            }
+                            if ui.button("清空").clicked() {
+                                if let Ok(mut st) = self.shared.write() {
+                                    st.clear_logs();
+                                }
                             }
                         }
                     });
@@ -1601,18 +1709,37 @@ impl eframe::App for OpenMvApp {
                         .unwrap_or_default();
                     draw_serial_plotter(ui, &series_snapshot);
                 } else {
+                    let replay_log_cursor = self.frozen_frame.as_ref().map(|f| f.log_cursor);
                     egui::ScrollArea::vertical()
                         .id_salt("log_scroll_area")
                         .auto_shrink([false, false])
-                        .stick_to_bottom(true)
+                        .stick_to_bottom(replay_log_cursor.is_none())
                         .show(ui, |ui| {
-                            for line in &logs {
+                            for entry in &log_entries {
+                                let line = &entry.text;
                                 let is_err = line.contains("Traceback")
                                     || line.contains("Error:")
                                     || line.starts_with("[错误]");
                                 let is_ok = line.contains("[DEPLOY_OK]");
-                                let mut rt = egui::RichText::new(line).monospace().size(12.5);
-                                if is_err {
+                                let is_replay_hit = replay_log_cursor
+                                    .map(|c| {
+                                        c > 0
+                                            && entry.cursor >= c.saturating_sub(2)
+                                            && entry.cursor <= c.saturating_add(1)
+                                    })
+                                    .unwrap_or(false);
+                                let display = if is_replay_hit {
+                                    format!("[{}] {}  ◀ 回放时刻", entry.ts, line)
+                                } else {
+                                    format!("[{}] {}", entry.ts, line)
+                                };
+                                let mut rt = egui::RichText::new(display).monospace().size(12.2);
+                                if is_replay_hit {
+                                    rt = rt
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(255, 225, 95))
+                                        .background_color(egui::Color32::from_rgb(58, 48, 22));
+                                } else if is_err {
                                     rt = rt.color(egui::Color32::from_rgb(255, 110, 110));
                                 } else if is_ok {
                                     rt = rt.color(egui::Color32::from_rgb(90, 235, 160));
@@ -1817,6 +1944,21 @@ impl eframe::App for OpenMvApp {
                     );
                 }
 
+                if let Some((tx, ty)) = self.target_px {
+                    let dx = tx as i32 - (frame_w as i32 / 2);
+                    let dy = ty as i32 - (frame_h as i32 / 2);
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(format!("🎯({tx},{ty}) 偏({dx:+},{dy:+})"))
+                            .monospace()
+                            .color(egui::Color32::from_rgb(70, 230, 255)),
+                    );
+                    if ui.small_button("复制 TARGET_PX").clicked() {
+                        ctx.copy_text(format!("TARGET_PX = ({tx}, {ty})"));
+                        self.copy_feedback_until = Some(Instant::now() + Duration::from_secs(2));
+                    }
+                }
+
                 if let Some(hp) = self.hover_pixel {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
@@ -1940,6 +2082,15 @@ impl eframe::App for OpenMvApp {
                 let shift_held = ctx.input(|i| i.modifiers.shift);
                 if response.secondary_clicked() {
                     self.clear_roi();
+                } else if response.clicked_by(egui::PointerButton::Primary) {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        let (nx, ny) = to_norm(pos);
+                        let px = ((nx * frame_data.width as f32).floor() as u32)
+                            .min(frame_data.width.saturating_sub(1));
+                        let py = ((ny * frame_data.height as f32).floor() as u32)
+                            .min(frame_data.height.saturating_sub(1));
+                        self.target_px = Some((px, py));
+                    }
                 } else if response.drag_started_by(egui::PointerButton::Primary) {
                     if let Some(pos) = response.interact_pointer_pos() {
                         let (nx, ny) = to_norm(pos);
@@ -2028,11 +2179,29 @@ impl eframe::App for OpenMvApp {
                     );
                 }
 
+                // Draw calibrated TARGET_PX crosshair if placed via single click
+                if let Some((tx, ty)) = self.target_px {
+                    let cx = img_rect.min.x
+                        + ((tx as f32 + 0.5) / frame_data.width.max(1) as f32) * img_rect.width();
+                    let cy = img_rect.min.y
+                        + ((ty as f32 + 0.5) / frame_data.height.max(1) as f32) * img_rect.height();
+                    let ch_stroke = egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(65, 230, 255));
+                    painter.line_segment(
+                        [egui::pos2(cx - 14.0, cy), egui::pos2(cx + 14.0, cy)],
+                        ch_stroke,
+                    );
+                    painter.line_segment(
+                        [egui::pos2(cx, cy - 14.0), egui::pos2(cx, cy + 14.0)],
+                        ch_stroke,
+                    );
+                    painter.circle_stroke(egui::pos2(cx, cy), 6.0, ch_stroke);
+                }
+
                 if self.frozen_frame.is_some() {
                     painter.text(
                         img_rect.min + egui::vec2(8.0, 6.0),
                         egui::Align2::LEFT_TOP,
-                        "⏸ 已冻结 (按空格恢复)",
+                        "⏸ 已冻结 (←/→ 逐帧回放并联动高亮日志 · 空格恢复)",
                         egui::FontId::proportional(13.0),
                         egui::Color32::from_rgb(255, 200, 80),
                     );

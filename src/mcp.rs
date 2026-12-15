@@ -3,9 +3,10 @@ use crate::lab::{
     simulate_lab_blobs, LabBatchRegion,
 };
 use crate::server::{
-    build_device_info_json, frame_to_jpeg, list_serial_ports_dto, next_fs_req_id, run_fs_probe,
-    run_test_script_closed_loop, save_blobs_snapshot, save_burst_capture, save_diff_snapshot,
-    save_frame_snapshot, save_mask_snapshot,
+    build_device_info_json, exec_script_with_options, frame_to_jpeg, list_serial_ports_dto,
+    next_fs_req_id, run_fs_probe, run_test_script_closed_loop, save_blobs_snapshot,
+    save_burst_capture, save_diff_snapshot, save_frame_snapshot, save_mask_snapshot,
+    save_trigger_snapshot,
 };
 use crate::state::{AppShared, LabThreshold, WorkerCommand};
 use crate::util::{
@@ -194,12 +195,39 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "openmv_control",
-            "description": "Stop the running script or send SYS_RESET to soft-reboot OpenMV.",
+            "description": "Control OpenMV lifecycle: stop script, soft-reboot (reset), self-heal reconnect (optional rerun), or toggle USB framebuffer streaming (stream_off measures true offline FPS).",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
                 "properties": {
-                    "action": { "type": "string", "enum": ["stop", "reset"] }
+                    "action": { "type": "string", "enum": ["stop", "reset", "reconnect", "stream_on", "stream_off"] },
+                    "rerun": { "type": "boolean", "description": "For action='reconnect', rerun last script after reconnecting", "default": false }
+                }
+            }
+        },
+        {
+            "name": "openmv_run_file",
+            "description": "Read a local Python file (e.g. E:\\main.py) and push it to OpenMV RAM, optionally performing a soft_reboot first to cleanly reload imported onboard modules.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "path": { "type": "string", "description": "Local file path to push" },
+                    "soft_reboot": { "type": "boolean", "description": "Soft-reboot OpenMV before running to reload modules", "default": false }
+                }
+            }
+        },
+        {
+            "name": "openmv_triggers",
+            "description": "Configure log-pattern event-triggered frame capture (e.g. 'sent=NONE|no parts') to catch fleeting vision dropouts, list captured triggers, or fetch a triggered frame inline.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["config", "list", "get_image", "clear"] },
+                    "pattern": { "type": "string", "description": "Pipe-separated log pattern for action='config'" },
+                    "id": { "type": "integer", "description": "Trigger ID for action='get_image' (defaults to latest)" },
+                    "grid": { "type": "boolean", "default": false }
                 }
             }
         },
@@ -617,13 +645,114 @@ fn execute_mcp_tool(
 
         "openmv_control" => {
             let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("stop");
+            let rerun = args.get("rerun").and_then(|v| v.as_bool()).unwrap_or(false);
             let cmd = match action {
                 "reset" => WorkerCommand::ResetDevice,
+                "reconnect" => WorkerCommand::Reconnect { rerun_last: rerun },
+                "stream_on" => WorkerCommand::SetFbEnabled(true),
+                "stream_off" => WorkerCommand::SetFbEnabled(false),
                 _ => WorkerCommand::StopScript,
             };
             match cmd_tx.send(cmd) {
                 Ok(()) => tool_text(json!({ "ok": true, "action": action }), false),
                 Err(e) => tool_text(json!({ "error": format!("{e}") }), true),
+            }
+        }
+
+        "openmv_run_file" => {
+            let Some(path) = args.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+                return tool_text(json!({ "error": "missing required parameter: path" }), true);
+            };
+            let soft_reboot = args.get("soft_reboot").and_then(|v| v.as_bool()).unwrap_or(false);
+            let script = match std::fs::read_to_string(path) {
+                Ok(s) => s,
+                Err(e) => return tool_text(json!({ "error": format!("read failed: {e}") }), true),
+            };
+            let bytes = script.len();
+            match exec_script_with_options(shared, cmd_tx, script, soft_reboot) {
+                Ok(()) => tool_text(json!({ "ok": true, "path": path, "bytes": bytes, "soft_reboot": soft_reboot }), false),
+                Err(e) => tool_text(json!({ "error": e }), true),
+            }
+        }
+
+        "openmv_triggers" => {
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+            match action {
+                "config" => {
+                    let pat = args
+                        .get("pattern")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_owned())
+                        .unwrap_or_default();
+                    let active = match shared.write() {
+                        Ok(mut st) => {
+                            st.trigger_pattern = if pat.is_empty() { None } else { Some(pat) };
+                            st.trigger_pattern.clone()
+                        }
+                        Err(_) => return tool_text(json!({ "error": "state lock poisoned" }), true),
+                    };
+                    tool_text(json!({ "ok": true, "pattern": active }), false)
+                }
+                "clear" => {
+                    if let Ok(mut st) = shared.write() {
+                        st.triggered_frames.clear();
+                    }
+                    tool_text(json!({ "ok": true, "cleared": true }), false)
+                }
+                "get_image" => {
+                    let id_opt = args.get("id").and_then(|v| v.as_u64());
+                    let grid = args.get("grid").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let cap_opt = shared.read().ok().and_then(|st| {
+                        if let Some(id) = id_opt {
+                            st.triggered_frames.iter().find(|t| t.id == id).cloned()
+                        } else {
+                            st.triggered_frames.back().cloned()
+                        }
+                    });
+                    let Some(cap) = cap_opt else {
+                        return tool_text(json!({ "error": "no matching triggered frame" }), true);
+                    };
+                    let jpeg = match frame_to_jpeg(&cap.frame, grid, None) {
+                        Ok(b) => b,
+                        Err(e) => return tool_text(json!({ "error": e }), true),
+                    };
+                    let path = save_trigger_snapshot(cap.id, &jpeg).ok();
+                    tool_text_and_image(
+                        json!({
+                            "id": cap.id,
+                            "ts_ms": cap.ts_ms,
+                            "ts": cap.ts,
+                            "matched_line": cap.matched_line,
+                            "luma": cap.frame.mean_luma(),
+                            "recent_logs": cap.recent_logs,
+                            "path": path,
+                        }),
+                        &jpeg,
+                    )
+                }
+                _ => {
+                    let Ok(st) = shared.read() else {
+                        return tool_text(json!({ "error": "state lock poisoned" }), true);
+                    };
+                    let items: Vec<Value> = st
+                        .triggered_frames
+                        .iter()
+                        .map(|t| {
+                            json!({
+                                "id": t.id,
+                                "ts_ms": t.ts_ms,
+                                "ts": t.ts,
+                                "matched_line": t.matched_line,
+                                "luma": t.frame.mean_luma(),
+                                "recent_logs": t.recent_logs,
+                            })
+                        })
+                        .collect();
+                    tool_text(
+                        json!({ "pattern": st.trigger_pattern, "count": items.len(), "triggers": items }),
+                        false,
+                    )
+                }
             }
         }
 

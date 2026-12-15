@@ -5,7 +5,7 @@ use crate::lab::{
     simulate_lab_blobs, LabBatchRegion, LabStats,
 };
 use crate::mcp::handle_mcp_jsonrpc;
-use crate::state::{AppShared, FrameData, LabThreshold, WorkerCommand};
+use crate::state::{format_ts_hms_ms, AppShared, FrameData, LabThreshold, WorkerCommand};
 use crate::util::{
     base64_decode, build_device_probe_script, build_fs_delete_script, build_fs_list_script,
     build_fs_read_script, build_fs_write_script, extract_fs_probe_json, matches_pipe_pattern,
@@ -59,15 +59,6 @@ struct ErrorResponse {
 }
 
 #[derive(Serialize)]
-struct SnapshotResponse {
-    ok: bool,
-    path: String,
-    width: u32,
-    height: u32,
-    grid: bool,
-}
-
-#[derive(Serialize)]
 struct RunAndSnapResponse {
     ok: bool,
     connected: bool,
@@ -104,13 +95,6 @@ struct MaskResponse {
     overlay: bool,
     grid: bool,
     path: String,
-}
-
-#[derive(Serialize)]
-struct LogsResponse {
-    ok: bool,
-    cursor: u64,
-    logs: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -283,6 +267,40 @@ pub fn save_mask_snapshot(jpeg: &[u8]) -> Result<String, String> {
 pub fn save_blobs_snapshot(jpeg: &[u8]) -> Result<String, String> {
     let target = snapshot_target_path("openmv_blobs.jpg");
     std::fs::write(&target, jpeg).map_err(|e| format!("failed to save blobs image: {e}"))?;
+    Ok(clean_abs_path(target))
+}
+
+/// Execute a script, optionally performing a soft reboot (`SYS_RESET`) first so imported
+/// onboard modules (like `detect.py`) are cleanly reloaded from Flash.
+pub fn exec_script_with_options(
+    shared: &AppShared,
+    cmd_tx: &Sender<WorkerCommand>,
+    script: String,
+    soft_reboot: bool,
+) -> Result<(), String> {
+    if soft_reboot {
+        cmd_tx
+            .send(WorkerCommand::ResetDevice)
+            .map_err(|e| format!("worker channel closed: {e}"))?;
+        // Wait briefly for disconnect + auto-reconnect (up to 3.0s)
+        std::thread::sleep(Duration::from_millis(450));
+        let deadline = Instant::now() + Duration::from_millis(2600);
+        while Instant::now() < deadline {
+            if shared.read().map(|st| st.connected).unwrap_or(false) {
+                std::thread::sleep(Duration::from_millis(120));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+    }
+    cmd_tx
+        .send(WorkerCommand::ExecScript { script })
+        .map_err(|e| format!("worker channel closed: {e}"))
+}
+
+pub fn save_trigger_snapshot(id: u64, jpeg: &[u8]) -> Result<String, String> {
+    let target = snapshot_target_path(&format!("openmv_trigger_{id}.jpg"));
+    std::fs::write(&target, jpeg).map_err(|e| format!("failed to save trigger frame: {e}"))?;
     Ok(clean_abs_path(target))
 }
 
@@ -754,18 +772,24 @@ fn api_manifest_json(bind_addr: &str) -> serde_json::Value {
         "mcp_stdio_command": "openmv-lite.exe --mcp",
         "endpoints": [
             { "method": "GET",  "path": "/",               "desc": "Self-describing API manifest (also GET /api)" },
-            { "method": "POST", "path": "/mcp",            "desc": "Native MCP JSON-RPC 2.0 endpoint (19 AI tools with inline image/jpeg)" },
+            { "method": "POST", "path": "/mcp",            "desc": "Native MCP JSON-RPC 2.0 endpoint (21 AI tools with inline image/jpeg)" },
             { "method": "GET",  "path": "/ports",          "desc": "List serial ports (OpenMV VIDs prioritized)" },
             { "method": "POST", "path": "/connect",        "query": "port=COM8, baud=921600", "desc": "Connect to OpenMV" },
+            { "method": "POST", "path": "/reconnect",      "query": "rerun=0|1", "desc": "Self-heal reconnect OpenMV (optionally auto-rerun last script)" },
+            { "method": "POST", "path": "/stream",         "query": "enable=0|1", "desc": "Toggle USB framebuffer preview (enable=0 for logs-only true offline FPS)" },
             { "method": "GET",  "path": "/device",         "query": "probe=0|1", "desc": "Device protocol/firmware version, recommended API (csi vs sensor), optional MicroPython RAM/hardware probe" },
             { "method": "GET",  "path": "/status",         "desc": "Return connected, port, fps, width, height, roi_lab, dataset, log_cursor, logs" },
             { "method": "GET",  "path": "/metrics",        "desc": "Image quality diagnostics: luma, over/underexposed ratio, Laplacian focus sharpness, motion diff, warnings" },
             { "method": "POST", "path": "/diff",           "body": "JSON {action:'anchor'|'compare', label, grid}", "desc": "Anchor baseline frame or compare Before/After side-by-side image + metric deltas" },
             { "method": "GET",  "path": "/diff.jpg",       "query": "grid=0", "desc": "Before/After side-by-side comparison JPEG against anchored frame" },
-            { "method": "GET",  "path": "/logs",           "query": "since=<log_cursor>", "desc": "Return incremental logs" },
+            { "method": "GET",  "path": "/logs",           "query": "since=<cursor>, tail=N, grep=pat1|pat2, timestamps=1", "desc": "Return incremental/filtered logs with host ms timestamps" },
+            { "method": "POST", "path": "/logs/record",    "body": "JSON {action:'start'|'stop', path?}", "desc": "Start/stop recording timestamped logs to disk file" },
             { "method": "POST", "path": "/logs/clear",     "desc": "Clear log ring buffer" },
+            { "method": "POST", "path": "/triggers/config","body": "JSON {pattern:'sent=NONE|no parts', clear?:false}", "desc": "Configure log-pattern event-triggered automatic frame capture (12-frame ring)" },
+            { "method": "GET",  "path": "/triggers",       "desc": "List captured event-triggered frames (id, ts, matched_line, luma, recent_logs)" },
+            { "method": "GET",  "path": "/triggers/image", "query": "id=<N>, grid=0", "desc": "Fetch JPEG of a specific event-triggered frame" },
             { "method": "GET",  "path": "/frame.jpg",      "query": "grid=1, step=40", "desc": "Latest frame JPEG" },
-            { "method": "POST", "path": "/snapshot",       "query": "grid=1, step=40", "desc": "Save openmv_latest.jpg and return path" },
+            { "method": "POST", "path": "/snapshot",       "query": "grid=1, step=40", "desc": "Save openmv_latest.jpg and return path + ts/fps/luma/recent_logs context" },
             { "method": "POST", "path": "/burst",          "query": "count=3, interval_ms=300, grid=1", "desc": "Multi-frame horizontal stitch openmv_burst.jpg" },
             { "method": "GET",  "path": "/lab",            "query": "x=..&y=..&w=..&h=.. OR x0..y1, trim=5", "desc": "Compute LAB minmax + 5%-95% robust_tuple + mean/median" },
             { "method": "POST", "path": "/lab/batch",      "body": "{\"regions\":[{\"name\",\"role\",\"x\",\"y\",\"w\",\"h\"}]}", "desc": "Multi-region LAB sampling + background overlap conflict ratio" },
@@ -774,7 +798,8 @@ fn api_manifest_json(bind_addr: &str) -> serde_json::Value {
             { "method": "POST", "path": "/mask",           "query": "l_min..b_max, overlay=1, grid=1", "desc": "Save openmv_mask.jpg + return hit_ratio & path" },
             { "method": "POST", "path": "/mask/blobs",     "body": "JSON or query l_min..b_max, min_pixels, min_area, overlay, boxes", "desc": "PC-side OpenMV find_blobs() simulator: returns blobs[], noise stats, openmv_blobs.jpg" },
             { "method": "GET",  "path": "/mask/blobs.jpg", "query": "l_min..b_max, min_pixels=20, overlay=1, boxes=1", "desc": "Annotated blob detection JPEG preview" },
-            { "method": "POST", "path": "/run",            "body": "UTF-8 Python", "desc": "Stop & execute Python script in RAM" },
+            { "method": "POST", "path": "/run",            "query": "soft_reboot=0|1", "body": "UTF-8 Python OR JSON {code|script, soft_reboot?}", "desc": "Stop & execute Python script in RAM (auto-detects JSON or raw Python)" },
+            { "method": "POST", "path": "/run_file",       "query": "path=E:\\main.py, soft_reboot=0|1", "body": "optional JSON {path, soft_reboot?}", "desc": "Read a local .py file and run it on OpenMV (avoids shell escaping)" },
             { "method": "POST", "path": "/run_and_snap",   "query": "wait_ms=1000, grid=1", "body": "UTF-8 Python", "desc": "One-shot closed loop: push -> wait -> snap -> new_logs + fps + path" },
             { "method": "POST", "path": "/test_script",    "body": "JSON {script,expect,fail,timeout_ms,capture_frame,grid,sync_editor}", "desc": "Smart early-exit closed-loop script test (stops immediately on match or Traceback)" },
             { "method": "POST", "path": "/deploy",         "query": "reset=1", "body": "UTF-8 Python", "desc": "Permanently flash script to onboard /main.py" },
@@ -953,17 +978,109 @@ fn handle_request(
                 .get("since")
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(0);
-            let resp = if let Ok(st) = shared.read() {
-                LogsResponse {
-                    ok: true,
-                    cursor: st.total_logs_pushed,
-                    logs: st.logs_since(since),
-                }
-            } else {
+            let tail = query.get("tail").and_then(|v| v.parse::<usize>().ok());
+            let grep = query.get("grep").map(|s| s.as_str()).unwrap_or("");
+            let with_ts = query
+                .get("timestamps")
+                .map(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+                .unwrap_or(false);
+
+            let Ok(st) = shared.read() else {
                 send_error(request, 500, "state lock poisoned");
                 return;
             };
-            send_json(request, 200, &resp);
+            let mut entries = st.log_entries_since(since);
+            if !grep.is_empty() {
+                entries.retain(|e| matches_pipe_pattern(&e.text, grep));
+            }
+            if let Some(n) = tail {
+                if entries.len() > n {
+                    let start = entries.len() - n;
+                    entries = entries.split_off(start);
+                }
+            }
+            let logs: Vec<String> = entries
+                .iter()
+                .map(|e| {
+                    if with_ts {
+                        format!("[{}] {}", e.ts, e.text)
+                    } else {
+                        e.text.clone()
+                    }
+                })
+                .collect();
+            send_json(
+                request,
+                200,
+                &serde_json::json!({
+                    "ok": true,
+                    "cursor": st.total_logs_pushed,
+                    "recording": st.log_record_path.is_some(),
+                    "record_path": st.log_record_path.as_ref().map(|p| clean_abs_path(p.clone())),
+                    "logs": logs,
+                    "entries": entries,
+                }),
+            );
+        }
+
+        (&Method::Post, "/logs/record") => {
+            let mut body = String::new();
+            let _ = request.as_reader().read_to_string(&mut body);
+            let body_json = serde_json::from_str::<serde_json::Value>(&body).ok();
+            let action = body_json
+                .as_ref()
+                .and_then(|v| v.get("action").and_then(|x| x.as_str()))
+                .or_else(|| query.get("action").map(|s| s.as_str()))
+                .unwrap_or("start");
+            let custom_path = body_json
+                .as_ref()
+                .and_then(|v| v.get("path").and_then(|x| x.as_str()))
+                .map(PathBuf::from)
+                .or_else(|| query.get("path").map(PathBuf::from));
+
+            if action == "stop" {
+                let (path_str, lines) = match shared.write() {
+                    Ok(mut st) => {
+                        let p = st.log_record_path.take().map(clean_abs_path);
+                        let c = st.log_record_lines;
+                        st.push_system_log(format!("[日志录盘] 已停止落盘，共写入 {c} 行"));
+                        (p, c)
+                    }
+                    Err(_) => {
+                        send_error(request, 500, "state lock poisoned");
+                        return;
+                    }
+                };
+                send_json(
+                    request,
+                    200,
+                    &serde_json::json!({ "ok": true, "recording": false, "path": path_str, "lines": lines }),
+                );
+            } else {
+                let target = custom_path.unwrap_or_else(|| {
+                    let dir = exe_dir().join("logs");
+                    let _ = std::fs::create_dir_all(&dir);
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    dir.join(format!("openmv_{ts}.log"))
+                });
+                if let Some(parent) = target.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let path_str = clean_abs_path(target.clone());
+                if let Ok(mut st) = shared.write() {
+                    st.log_record_path = Some(target);
+                    st.log_record_lines = 0;
+                    st.push_system_log(format!("[日志录盘] 开始记录带毫秒时间戳日志 -> {path_str}"));
+                }
+                send_json(
+                    request,
+                    200,
+                    &serde_json::json!({ "ok": true, "recording": true, "path": path_str }),
+                );
+            }
         }
 
         (&Method::Post, "/logs/clear") => {
@@ -984,17 +1101,227 @@ fn handle_request(
             );
         }
 
-        (&Method::Post, "/run") => {
-            let mut script = String::new();
-            if let Err(e) = request.as_reader().read_to_string(&mut script) {
-                send_error(request, 400, format!("failed to read request body: {e}"));
-                return;
-            }
-            if let Err(e) = cmd_tx.send(WorkerCommand::ExecScript { script }) {
+        (&Method::Post, "/reconnect") => {
+            let mut body = String::new();
+            let _ = request.as_reader().read_to_string(&mut body);
+            let rerun = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v.get("rerun").and_then(|x| x.as_bool()))
+                .unwrap_or_else(|| query_bool(&query, "rerun"));
+            if let Err(e) = cmd_tx.send(WorkerCommand::Reconnect { rerun_last: rerun }) {
                 send_error(request, 500, format!("worker channel closed: {e}"));
                 return;
             }
-            send_json(request, 200, &OkResponse { ok: true });
+            let deadline = Instant::now() + Duration::from_millis(2000);
+            let mut is_connected = false;
+            let mut port = None;
+            while Instant::now() < deadline {
+                if let Ok(st) = shared.read() {
+                    if st.connected {
+                        is_connected = true;
+                        port = st.port_name.clone();
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            send_json(
+                request,
+                200,
+                &serde_json::json!({ "ok": is_connected, "connected": is_connected, "port": port, "rerun": rerun }),
+            );
+        }
+
+        (&Method::Post, "/stream") => {
+            let mut body = String::new();
+            let _ = request.as_reader().read_to_string(&mut body);
+            let enable = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v.get("enable").and_then(|x| x.as_bool()))
+                .or_else(|| {
+                    query
+                        .get("enable")
+                        .map(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+                })
+                .unwrap_or(true);
+            if let Err(e) = cmd_tx.send(WorkerCommand::SetFbEnabled(enable)) {
+                send_error(request, 500, format!("worker channel closed: {e}"));
+                return;
+            }
+            send_json(request, 200, &serde_json::json!({ "ok": true, "fb_enabled": enable }));
+        }
+
+        (&Method::Post, "/triggers/config") => {
+            let mut body = String::new();
+            let _ = request.as_reader().read_to_string(&mut body);
+            let body_json = serde_json::from_str::<serde_json::Value>(&body).ok();
+            let pattern = body_json
+                .as_ref()
+                .and_then(|v| v.get("pattern").and_then(|x| x.as_str()))
+                .map(|s| s.trim().to_owned())
+                .or_else(|| query.get("pattern").map(|s| s.trim().to_owned()));
+            let clear = body_json
+                .as_ref()
+                .and_then(|v| v.get("clear").and_then(|x| x.as_bool()))
+                .unwrap_or_else(|| query_bool(&query, "clear"));
+
+            let active_pat = match shared.write() {
+                Ok(mut st) => {
+                    if clear {
+                        st.triggered_frames.clear();
+                    }
+                    if let Some(p) = pattern {
+                        st.trigger_pattern = if p.is_empty() { None } else { Some(p) };
+                    }
+                    st.trigger_pattern.clone()
+                }
+                Err(_) => {
+                    send_error(request, 500, "state lock poisoned");
+                    return;
+                }
+            };
+            send_json(
+                request,
+                200,
+                &serde_json::json!({ "ok": true, "pattern": active_pat, "cleared": clear }),
+            );
+        }
+
+        (&Method::Get, "/triggers") => {
+            let Ok(st) = shared.read() else {
+                send_error(request, 500, "state lock poisoned");
+                return;
+            };
+            let items: Vec<serde_json::Value> = st
+                .triggered_frames
+                .iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "id": t.id,
+                        "ts_ms": t.ts_ms,
+                        "ts": t.ts,
+                        "matched_line": t.matched_line,
+                        "width": t.frame.width,
+                        "height": t.frame.height,
+                        "luma": t.frame.mean_luma(),
+                        "recent_logs": t.recent_logs,
+                        "image_url": format!("/triggers/image?id={}", t.id),
+                    })
+                })
+                .collect();
+            send_json(
+                request,
+                200,
+                &serde_json::json!({
+                    "ok": true,
+                    "pattern": st.trigger_pattern,
+                    "count": items.len(),
+                    "triggers": items,
+                }),
+            );
+        }
+
+        (&Method::Get, "/triggers/image") => {
+            let id_opt = query.get("id").and_then(|s| s.parse::<u64>().ok());
+            let grid = query_bool(&query, "grid");
+            let cap_opt = shared.read().ok().and_then(|st| {
+                if let Some(id) = id_opt {
+                    st.triggered_frames.iter().find(|t| t.id == id).cloned()
+                } else {
+                    st.triggered_frames.back().cloned()
+                }
+            });
+            let Some(cap) = cap_opt else {
+                send_error(request, 404, "no matching triggered frame");
+                return;
+            };
+            match frame_to_jpeg(&cap.frame, grid, None) {
+                Ok(jpeg) => {
+                    let resp = Response::from_data(jpeg)
+                        .with_status_code(StatusCode(200))
+                        .with_header(jpeg_header())
+                        .with_header(cors_header());
+                    let _ = request.respond(resp);
+                }
+                Err(e) => send_error(request, 500, e),
+            }
+        }
+
+        (&Method::Post, "/run") => {
+            let mut body = String::new();
+            if let Err(e) = request.as_reader().read_to_string(&mut body) {
+                send_error(request, 400, format!("failed to read request body: {e}"));
+                return;
+            }
+            // Auto-detect JSON `{code|script, soft_reboot?}` vs raw Python source
+            let (script, soft_reboot) = if body.trim_start().starts_with('{') {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                    if let Some(s) = v
+                        .get("code")
+                        .or_else(|| v.get("script"))
+                        .and_then(|x| x.as_str())
+                    {
+                        let sr = v
+                            .get("soft_reboot")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or_else(|| query_bool(&query, "soft_reboot"));
+                        (s.to_owned(), sr)
+                    } else {
+                        (body, query_bool(&query, "soft_reboot"))
+                    }
+                } else {
+                    (body, query_bool(&query, "soft_reboot"))
+                }
+            } else {
+                (body, query_bool(&query, "soft_reboot"))
+            };
+
+            if let Err(e) = exec_script_with_options(shared, cmd_tx, script, soft_reboot) {
+                send_error(request, 500, e);
+                return;
+            }
+            send_json(
+                request,
+                200,
+                &serde_json::json!({ "ok": true, "soft_reboot": soft_reboot }),
+            );
+        }
+
+        (&Method::Post, "/run_file") => {
+            let mut body = String::new();
+            let _ = request.as_reader().read_to_string(&mut body);
+            let body_json = serde_json::from_str::<serde_json::Value>(&body).ok();
+            let path_str = body_json
+                .as_ref()
+                .and_then(|v| v.get("path").and_then(|x| x.as_str()))
+                .map(|s| s.to_owned())
+                .or_else(|| query.get("path").cloned());
+            let soft_reboot = body_json
+                .as_ref()
+                .and_then(|v| v.get("soft_reboot").and_then(|x| x.as_bool()))
+                .unwrap_or_else(|| query_bool(&query, "soft_reboot"));
+
+            let Some(path_str) = path_str.filter(|s| !s.is_empty()) else {
+                send_error(request, 400, "missing `path` parameter (e.g. E:\\main.py)");
+                return;
+            };
+            let script = match std::fs::read_to_string(&path_str) {
+                Ok(s) => s,
+                Err(e) => {
+                    send_error(request, 400, format!("failed to read `{path_str}`: {e}"));
+                    return;
+                }
+            };
+            let bytes = script.len();
+            if let Err(e) = exec_script_with_options(shared, cmd_tx, script, soft_reboot) {
+                send_error(request, 500, e);
+                return;
+            }
+            send_json(
+                request,
+                200,
+                &serde_json::json!({ "ok": true, "path": path_str, "bytes": bytes, "soft_reboot": soft_reboot }),
+            );
         }
 
         (&Method::Post, "/deploy") => {
@@ -1119,7 +1446,23 @@ fn handle_request(
         }
 
         (&Method::Post, "/snapshot") => {
-            let frame_opt = shared.read().ok().and_then(|st| st.frame.clone());
+            let (frame_opt, fps, recent_logs) = match shared.read() {
+                Ok(st) => {
+                    let logs: Vec<String> = st
+                        .log_entries
+                        .iter()
+                        .rev()
+                        .take(5)
+                        .rev()
+                        .map(|e| format!("[{}] {}", e.ts, e.text))
+                        .collect();
+                    (st.frame.clone(), (st.fps * 10.0).round() / 10.0, logs)
+                }
+                Err(_) => {
+                    send_error(request, 500, "state lock poisoned");
+                    return;
+                }
+            };
             let Some(frame) = frame_opt else {
                 send_error(request, 404, "no frame available");
                 return;
@@ -1130,13 +1473,18 @@ fn handle_request(
                 Ok(abs_path) => send_json(
                     request,
                     200,
-                    &SnapshotResponse {
-                        ok: true,
-                        path: abs_path,
-                        width: frame.width,
-                        height: frame.height,
-                        grid,
-                    },
+                    &serde_json::json!({
+                        "ok": true,
+                        "path": abs_path,
+                        "width": frame.width,
+                        "height": frame.height,
+                        "grid": grid,
+                        "ts_ms": frame.ts_ms,
+                        "ts": format_ts_hms_ms(frame.ts_ms),
+                        "fps": fps,
+                        "luma": frame.mean_luma(),
+                        "recent_logs": recent_logs,
+                    }),
                 ),
                 Err(e) => send_error(request, 500, e),
             }

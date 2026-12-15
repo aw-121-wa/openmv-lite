@@ -452,6 +452,8 @@ mod tests {
             rgb: vec![30u8; 80 * 60 * 3],
             jpeg: None,
             seq: 1,
+            ts_ms: 1000,
+            log_cursor: 0,
         };
         let f2 = FrameData {
             width: 80,
@@ -459,6 +461,8 @@ mod tests {
             rgb: vec![100u8; 80 * 60 * 3],
             jpeg: None,
             seq: 2,
+            ts_ms: 1300,
+            log_cursor: 1,
         };
 
         let gridded = draw_grid_overlay(&f1.rgb, f1.width, f1.height, Some(40));

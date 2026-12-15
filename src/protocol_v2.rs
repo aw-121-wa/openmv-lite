@@ -1,4 +1,4 @@
-use crate::state::FrameData;
+use crate::state::{now_ts_ms, FrameData};
 use crate::usbdbg::UsbDbgError;
 use image::ImageFormat;
 use serialport::{ClearBuffer, SerialPort};
@@ -491,12 +491,12 @@ impl ProtocolV2Client {
         self.recv_packet(PACKET_TIMEOUT)
     }
 
-    /// Sends a command and automatically resyncs + retries once on sequence/checksum/soft-reboot mismatch
-    /// (matching official `openmv-python`'s `_resync()` + `@retry_if_failed` behavior).
+    /// Sends a command and automatically resyncs + retries once on NAK/sequence/checksum/timeout
+    /// (self-healing against hot-plug glitches and high-frequency protocol hiccups).
     fn send_cmd(&mut self, opcode: u8, channel: u8, data: &[u8]) -> Result<RecvOutcome, UsbDbgError> {
         match self.send_cmd_once(opcode, channel, data) {
             Ok(outcome) => Ok(outcome),
-            Err(UsbDbgError::Protocol(_)) => {
+            Err(UsbDbgError::Protocol(_)) | Err(UsbDbgError::Timeout) => {
                 self.resync_and_init(Duration::from_millis(500))?;
                 self.send_cmd_once(opcode, channel, data)
             }
@@ -709,6 +709,8 @@ impl ProtocolV2Client {
                             rgb: rgb_img.into_raw(),
                             jpeg: Some(raw.to_vec()),
                             seq,
+                            ts_ms: now_ts_ms(),
+                            log_cursor: 0,
                         }))
                     }
                     Err(_) => Ok(None),
@@ -730,6 +732,8 @@ impl ProtocolV2Client {
                         rgb,
                         jpeg: None,
                         seq,
+                        ts_ms: now_ts_ms(),
+                        log_cursor: 0,
                     }))
                 }
                 PIXFORMAT_RGB565 => {
@@ -753,6 +757,8 @@ impl ProtocolV2Client {
                         rgb,
                         jpeg: None,
                         seq,
+                        ts_ms: now_ts_ms(),
+                        log_cursor: 0,
                     }))
                 }
                 _ => Ok(None),

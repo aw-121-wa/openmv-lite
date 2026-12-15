@@ -1,6 +1,6 @@
 [package]
 name = "openmv-lite"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Minimal, low-latency native OpenMV client for Windows with built-in HTTP API for AI Agents"
 

@@ -1,5 +1,5 @@
 use crate::protocol_v2::ProtocolV2Client;
-use crate::state::{AppShared, FrameData, WorkerCommand};
+use crate::state::{now_ts_ms, AppShared, FrameData, WorkerCommand};
 use crate::util::build_flash_deploy_script;
 use eframe::egui;
 use image::ImageFormat;
@@ -21,7 +21,7 @@ pub const USBDBG_TX_BUF_LEN: u8 = 0x8E;
 pub const USBDBG_TX_BUF: u8 = 0x8F;
 
 const SERIAL_TIMEOUT: Duration = Duration::from_millis(300);
-const RECONNECT_INTERVAL: Duration = Duration::from_millis(800);
+const RECONNECT_INTERVAL: Duration = Duration::from_millis(400);
 const OPENMV_VIDS: &[u16] = &[0x1209, 0x37C5, 0x0483];
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TX_BUF_BYTES: usize = 64 * 1024;
@@ -203,6 +203,8 @@ impl UsbDbgClient {
                         rgb: rgb_img.into_raw(),
                         jpeg: Some(raw),
                         seq,
+                        ts_ms: now_ts_ms(),
+                        log_cursor: 0,
                     }))
                 }
                 Err(_) => {
@@ -224,6 +226,8 @@ impl UsbDbgClient {
                 rgb,
                 jpeg: None,
                 seq,
+                ts_ms: now_ts_ms(),
+                log_cursor: 0,
             }))
         } else if bpp == 2 {
             // OpenMV RGB565 (big-endian in framebuffer) -> RGB888
@@ -243,6 +247,8 @@ impl UsbDbgClient {
                 rgb,
                 jpeg: None,
                 seq,
+                ts_ms: now_ts_ms(),
+                log_cursor: 0,
             }))
         } else {
             // bpp == 3: already RGB888
@@ -252,6 +258,8 @@ impl UsbDbgClient {
                 rgb: raw,
                 jpeg: None,
                 seq,
+                ts_ms: now_ts_ms(),
+                log_cursor: 0,
             }))
         }
     }
@@ -432,6 +440,7 @@ pub fn spawn_usbdbg_worker(
 struct WorkerCtx {
     auto_reconnect: bool,
     want_connected: bool,
+    fb_enabled: bool,
     last_port_name: Option<String>,
     last_baud_rate: u32,
     last_reconnect_attempt: Instant,
@@ -493,6 +502,7 @@ fn worker_loop(shared: AppShared, cmd_rx: Receiver<WorkerCommand>, egui_ctx: egu
     let mut ctx = WorkerCtx {
         auto_reconnect: true,
         want_connected: false,
+        fb_enabled: true,
         last_port_name: None,
         last_baud_rate: 921_600,
         last_reconnect_attempt: Instant::now() - RECONNECT_INTERVAL,
@@ -525,7 +535,7 @@ fn worker_loop(shared: AppShared, cmd_rx: Receiver<WorkerCommand>, egui_ctx: egu
                     {
                         let proto_label = dev.protocol_label();
                         let (proto_ver, fw_ver) = dev.protocol_and_fw();
-                        let fb_res = dev.fb_enable(true);
+                        let fb_res = dev.fb_enable(ctx.fb_enabled);
                         ctx.last_port_name = Some(target_port.clone());
                         ctx.consecutive_timeouts = 0;
                         ctx.fps_frames = 0;
@@ -586,11 +596,11 @@ fn worker_loop(shared: AppShared, cmd_rx: Receiver<WorkerCommand>, egui_ctx: egu
             }
         }
 
-        // 2b. Pull latest framebuffer if still healthy
-        if fatal_err.is_none() && ctx.consecutive_timeouts < MAX_CONSECUTIVE_TIMEOUTS {
+        // 2b. Pull latest framebuffer if still healthy and preview stream is enabled
+        if ctx.fb_enabled && fatal_err.is_none() && ctx.consecutive_timeouts < MAX_CONSECUTIVE_TIMEOUTS {
             let next_seq = frame_seq.wrapping_add(1);
             match dev.poll_frame(next_seq) {
-                Ok(Some(frame)) => {
+                Ok(Some(mut frame)) => {
                     ctx.consecutive_timeouts = 0;
                     frame_seq = next_seq;
                     ctx.fps_frames += 1;
@@ -605,6 +615,7 @@ fn worker_loop(shared: AppShared, cmd_rx: Receiver<WorkerCommand>, egui_ctx: egu
                     };
 
                     if let Ok(mut st) = shared.write() {
+                        frame.log_cursor = st.total_logs_pushed;
                         let arc_frame = Arc::new(frame);
                         st.prev_frame = st.frame.take();
                         st.frame = Some(Arc::clone(&arc_frame));
@@ -694,6 +705,87 @@ fn handle_command(
                 egui_ctx.request_repaint();
             }
         }
+        WorkerCommand::SetFbEnabled(enabled) => {
+            ctx.fb_enabled = enabled;
+            if let Ok(mut st) = shared.write() {
+                st.fb_enabled = enabled;
+                if !enabled {
+                    st.fps = 0.0;
+                }
+            }
+            if let Some(dev) = client.as_mut() {
+                let _ = dev.fb_enable(enabled);
+                if let Ok(mut st) = shared.write() {
+                    st.push_system_log(if enabled {
+                        "[系统] 已恢复 USB 画面预览传输"
+                    } else {
+                        "[系统] 已暂停 USB 图传（仅看日志模式，板子可跑出接近脱机的真实帧率）"
+                    });
+                }
+            }
+            egui_ctx.request_repaint();
+        }
+        WorkerCommand::Reconnect { rerun_last } => {
+            *client = None;
+            ctx.want_connected = true;
+            let target_port = find_reconnect_port(ctx.last_port_name.as_deref());
+            if let Some(port_name) = target_port {
+                match OpenMvDevice::open_auto(&port_name, ctx.last_baud_rate) {
+                    Ok(mut dev) => {
+                        let proto_label = dev.protocol_label();
+                        let (proto_ver, fw_ver) = dev.protocol_and_fw();
+                        let _ = dev.fb_enable(ctx.fb_enabled);
+                        let last_script = shared
+                            .read()
+                            .ok()
+                            .and_then(|st| st.last_exec_script.clone());
+                        let mut reran = false;
+                        if rerun_last {
+                            if let Some(ref s) = last_script {
+                                if dev.script_exec(s).is_ok() {
+                                    reran = true;
+                                }
+                            }
+                        }
+                        ctx.last_port_name = Some(port_name.clone());
+                        ctx.consecutive_timeouts = 0;
+                        ctx.fps_frames = 0;
+                        ctx.fps_window_start = Instant::now();
+                        *client = Some(dev);
+                        if let Ok(mut st) = shared.write() {
+                            st.connected = true;
+                            st.port_name = Some(port_name.clone());
+                            st.protocol_version = Some(proto_ver);
+                            st.firmware_version = fw_ver;
+                            st.fps = 0.0;
+                            st.status_message = format!("已连接 {port_name}");
+                            st.push_system_log(format!(
+                                "[系统] 已重新连接到 {port_name} [{proto_label}]{}",
+                                if reran { "（已自动重跑上次脚本）" } else { "" }
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        disconnect_and_reset(
+                            client,
+                            shared,
+                            format!("重连 {port_name} 失败 ({err})"),
+                            ctx.auto_reconnect,
+                            egui_ctx,
+                        );
+                    }
+                }
+            } else {
+                disconnect_and_reset(
+                    client,
+                    shared,
+                    "未检测到 OpenMV 串口，等待设备插入".to_owned(),
+                    ctx.auto_reconnect,
+                    egui_ctx,
+                );
+            }
+            egui_ctx.request_repaint();
+        }
         WorkerCommand::Connect {
             port_name,
             baud_rate,
@@ -706,8 +798,8 @@ fn handle_command(
                 Ok(mut dev) => {
                     let proto_label = dev.protocol_label();
                     let (proto_ver, fw_ver) = dev.protocol_and_fw();
-                    // Enable framebuffer streaming by default on connect
-                    let fb_res = dev.fb_enable(true);
+                    // Apply current framebuffer streaming preference on connect
+                    let fb_res = dev.fb_enable(ctx.fb_enabled);
                     ctx.consecutive_timeouts = 0;
                     ctx.fps_frames = 0;
                     ctx.fps_window_start = Instant::now();
@@ -839,6 +931,9 @@ fn handle_command(
             egui_ctx.request_repaint();
         }
         WorkerCommand::ExecScript { script } => {
+            if let Ok(mut st) = shared.write() {
+                st.last_exec_script = Some(script.clone());
+            }
             if let Some(dev) = client.as_mut() {
                 match dev.script_exec(&script) {
                     Ok(()) => {
