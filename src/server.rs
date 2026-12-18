@@ -227,11 +227,16 @@ fn snapshot_target_path(filename: &str) -> PathBuf {
 }
 
 pub fn clean_abs_path(path: PathBuf) -> String {
-    path.canonicalize()
-        .unwrap_or(path)
-        .to_string_lossy()
-        .trim_start_matches(r"\\?\")
-        .to_owned()
+    let path = path.canonicalize().unwrap_or(path);
+    let value = path.to_string_lossy();
+    #[cfg(windows)]
+    if let Some(rest) = value.strip_prefix(r"\\?\") {
+        if let Some(network) = rest.strip_prefix(r"UNC\") {
+            return format!(r"\\{network}");
+        }
+        return rest.to_owned();
+    }
+    value.into_owned()
 }
 
 pub fn frame_to_jpeg(
@@ -769,7 +774,7 @@ fn api_manifest_json(bind_addr: &str) -> serde_json::Value {
         "version": env!("CARGO_PKG_VERSION"),
         "base_url": format!("http://{bind_addr}"),
         "mcp_http_endpoint": format!("http://{bind_addr}/mcp"),
-        "mcp_stdio_command": "openmv-lite.exe --mcp",
+        "mcp_stdio_command": if cfg!(windows) { "openmv-lite.exe --mcp" } else { "openmv-lite --mcp" },
         "endpoints": [
             { "method": "GET",  "path": "/",               "desc": "Self-describing API manifest (also GET /api)" },
             { "method": "POST", "path": "/mcp",            "desc": "Native MCP JSON-RPC 2.0 endpoint (21 AI tools with inline image/jpeg)" },

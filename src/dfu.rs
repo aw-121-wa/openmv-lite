@@ -13,17 +13,25 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+#[cfg(windows)]
+const CURL: &str = "curl.exe";
+#[cfg(not(windows))]
+const CURL: &str = "curl";
+#[cfg(windows)]
 const DFU_UTIL_WIN64_URL: &str = "https://github.com/arduino/dfu-util/releases/download/v0.11-arduino6/dfu-util-0.11-arduino6-windows_amd64.tar.gz";
 const OPENMV_RELEASES_API: &str = "https://api.github.com/repos/openmv/openmv/releases?per_page=10";
 
 /// Locate `dfu-util.exe` next to `openmv-lite.exe` first, then fall back to `PATH`.
 pub fn find_dfu_util() -> Option<PathBuf> {
+    #[cfg(windows)]
     let dir = exe_dir();
+    #[cfg(windows)]
     let local_candidates = [
         dir.join("dfu-util.exe"),
         dir.join("dfu-util").join("dfu-util.exe"),
         dir.join("tools").join("dfu-util.exe"),
     ];
+    #[cfg(windows)]
     for c in local_candidates {
         if c.is_file() {
             return Some(c);
@@ -75,6 +83,12 @@ fn log_msg(shared: &AppShared, egui_ctx: Option<&egui::Context>, msg: impl Into<
     }
 }
 
+#[cfg(not(windows))]
+pub fn ensure_dfu_util(_: &AppShared, _: Option<&egui::Context>) -> Result<PathBuf, String> {
+    find_dfu_util().ok_or_else(|| "请安装 dfu-util 并加入 PATH".to_owned())
+}
+
+#[cfg(windows)]
 /// Ensure `dfu-util.exe` is available; if missing, automatically download the official
 /// Arduino `dfu-util` 0.11 static Windows binary (173 KB) next to `openmv-lite.exe`.
 pub fn ensure_dfu_util(shared: &AppShared, egui_ctx: Option<&egui::Context>) -> Result<PathBuf, String> {
@@ -94,7 +108,7 @@ pub fn ensure_dfu_util(shared: &AppShared, egui_ctx: Option<&egui::Context>) -> 
     let _ = std::fs::remove_dir_all(&extract_dir);
     let _ = std::fs::create_dir_all(&extract_dir);
 
-    let mut dl = Command::new("curl.exe");
+    let mut dl = Command::new(CURL);
     dl.args(["-sSL", "--fail", "--max-time", "45", DFU_UTIL_WIN64_URL, "-o"])
         .arg(&tmp_tar);
     #[cfg(windows)]
@@ -154,7 +168,7 @@ fn fetch_official_firmware_dfu(
         ),
     );
 
-    let mut api = Command::new("curl.exe");
+    let mut api = Command::new(CURL);
     api.args([
         "-sSL",
         "--fail",
@@ -168,7 +182,7 @@ fn fetch_official_firmware_dfu(
     api.creation_flags(CREATE_NO_WINDOW);
     let out = api
         .output()
-        .map_err(|e| format!("调用 curl.exe 查询 GitHub API 失败: {e}"))?;
+        .map_err(|e| format!("调用 curl 查询 GitHub API 失败: {e}"))?;
     if !out.status.success() {
         return Err("查询 GitHub Releases 失败（请检查网络连接）".to_owned());
     }
@@ -249,7 +263,7 @@ fn fetch_official_firmware_dfu(
         format!("[固件更新] 发现 {tag}，正在下载 {asset_name} ({size_mb:.1} MB)..."),
     );
 
-    let mut dl = Command::new("curl.exe");
+    let mut dl = Command::new(CURL);
     dl.args(["-sSL", "--fail", "--max-time", "300", download_url, "-o"])
         .arg(&zip_path);
     #[cfg(windows)]
@@ -279,7 +293,12 @@ fn fetch_official_firmware_dfu(
 
     let mut found_file: Option<PathBuf> = None;
     for member in &candidates {
+        #[cfg(windows)]
         let mut ex = Command::new("tar.exe");
+        #[cfg(target_os = "macos")]
+        let mut ex = Command::new("tar");
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let mut ex = Command::new("bsdtar");
         ex.arg("-xf")
             .arg(&zip_path)
             .arg("-C")
@@ -287,8 +306,17 @@ fn fetch_official_firmware_dfu(
             .arg(member);
         #[cfg(windows)]
         ex.creation_flags(CREATE_NO_WINDOW);
-        let _ = ex.status();
-        let candidate_path = extract_dir.join(member.replace('/', "\\"));
+        let status = ex.status();
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let status = status.or_else(|_| {
+            Command::new("unzip")
+                .arg("-o").arg(&zip_path).arg(member).arg("-d").arg(&extract_dir)
+                .status()
+        });
+        if !status.map_err(|e| format!("无法启动 ZIP 解压工具: {e}"))?.success() {
+            continue;
+        }
+        let candidate_path = extract_dir.join(member);
         if candidate_path.is_file() {
             found_file = Some(candidate_path);
             break;

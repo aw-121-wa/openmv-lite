@@ -142,7 +142,7 @@ impl OpenMvApp {
         http_port: u16,
     ) -> Self {
         configure_chinese_fonts(&cc.egui_ctx);
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        apply_modern_theme(&cc.egui_ctx);
 
         let cfg = AppConfig::load(http_port);
         let (initial_code, initial_mtime) = match cfg.last_script.as_ref() {
@@ -1155,12 +1155,18 @@ impl eframe::App for OpenMvApp {
         egui::TopBottomPanel::top("top_toolbar")
             .frame(
                 egui::Frame::side_top_panel(&ctx.style())
-                    .inner_margin(egui::Margin::symmetric(10.0, 8.0)),
+                    .fill(egui::Color32::from_rgb(20, 25, 34))
+                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(38, 48, 66)))
+                    .inner_margin(egui::Margin::symmetric(12.0, 8.0)),
             )
             .show(ctx, |ui| {
-                // Row 1: Serial port connection & live telemetry
+                // Row 1: Serial port connection & telemetry pill badges + AI & Settings menus
                 ui.horizontal(|ui| {
-                    ui.label("串口:");
+                    ui.label(
+                        egui::RichText::new("串口")
+                            .color(egui::Color32::from_rgb(155, 170, 195))
+                            .strong(),
+                    );
 
                     let selected_label = self
                         .ports
@@ -1175,13 +1181,13 @@ impl eframe::App for OpenMvApp {
 
                     let mut port_changed = false;
                     egui::ComboBox::from_id_salt("com_port_selector")
-                        .width(250.0)
+                        .width(235.0)
                         .selected_text(selected_label)
                         .show_ui(ui, |ui| {
                             for item in &self.ports {
                                 let text = if item.is_openmv {
                                     egui::RichText::new(&item.label)
-                                        .color(egui::Color32::from_rgb(80, 220, 140))
+                                        .color(egui::Color32::from_rgb(80, 230, 150))
                                         .strong()
                                 } else {
                                     egui::RichText::new(&item.label)
@@ -1202,23 +1208,23 @@ impl eframe::App for OpenMvApp {
                         self.save_config();
                     }
 
-                    if ui.button("刷新").clicked() {
+                    if ui.button("↻").on_hover_text("异步刷新串口列表").clicked() {
                         self.refresh_ports();
                     }
 
                     if connected {
                         let btn = egui::Button::new(
-                            egui::RichText::new("断开").color(egui::Color32::WHITE),
+                            egui::RichText::new("断开").color(egui::Color32::WHITE).strong(),
                         )
-                        .fill(egui::Color32::from_rgb(180, 55, 55));
+                        .fill(egui::Color32::from_rgb(185, 58, 64));
                         if ui.add(btn).clicked() {
                             let _ = self.cmd_tx.send(WorkerCommand::Disconnect);
                         }
                     } else {
                         let btn = egui::Button::new(
-                            egui::RichText::new("连接").color(egui::Color32::WHITE),
+                            egui::RichText::new("连接").color(egui::Color32::WHITE).strong(),
                         )
-                        .fill(egui::Color32::from_rgb(40, 130, 80));
+                        .fill(egui::Color32::from_rgb(36, 138, 86));
                         if ui
                             .add_enabled(!self.selected_port.is_empty(), btn)
                             .clicked()
@@ -1231,11 +1237,39 @@ impl eframe::App for OpenMvApp {
                         }
                     }
 
-                    ui.separator();
-
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.menu_button("AI 接入 ▾", |ui| {
-                            if ui.button("复制 MCP 配置 (JSON)").clicked() {
+                        // Settings dropdown (packs low-frequency persistent switches neatly)
+                        ui.menu_button("⚙ 选项 ▾", |ui| {
+                            if ui
+                                .checkbox(&mut self.watch_auto_push, "保存自动推送")
+                                .on_hover_text("兼容外置编辑器（Zed/VS Code）与内置编辑器 Ctrl+S 保存自动推送")
+                                .changed()
+                            {
+                                if self.watch_auto_push {
+                                    if let Some(ref path) = self.script_path {
+                                        self.last_script_mtime = std::fs::metadata(path)
+                                            .ok()
+                                            .and_then(|m| m.modified().ok());
+                                    }
+                                }
+                                self.save_config();
+                            }
+                            if ui.checkbox(&mut self.auto_reconnect, "拔线自动重连 (400ms)").changed() {
+                                let _ = self
+                                    .cmd_tx
+                                    .send(WorkerCommand::SetAutoReconnect(self.auto_reconnect));
+                                self.save_config();
+                            }
+                            if ui.checkbox(&mut self.auto_connect_on_start, "启动自动连接").changed() {
+                                self.save_config();
+                            }
+                            ui.separator();
+                            ui.checkbox(&mut self.release_strip_debug, "烧录 main.py 自动关画框")
+                                .on_hover_text("正式写入 /main.py 时自动将 DRAW_OVERLAY=True / DEBUG=True 改为 False");
+                        });
+
+                        ui.menu_button("✨ AI 接入 ▾", |ui| {
+                            if ui.button("📋 复制 MCP 配置 (JSON)").clicked() {
                                 let exe = std::env::current_exe()
                                     .ok()
                                     .map(|p| p.to_string_lossy().replace('\\', "\\\\"))
@@ -1250,9 +1284,9 @@ impl eframe::App for OpenMvApp {
                                 }
                                 ui.close_menu();
                             }
-                            if ui.button("复制 HTTP AI 接管提示词").clicked() {
+                            if ui.button("💬 复制 HTTP AI 接管提示词").clicked() {
                                 let prompt = format!(
-                                    "本机已运行 OpenMV Lite (http://127.0.0.1:{}/)。请先 GET http://127.0.0.1:{}/ 了解全部接口（含看图、LAB自动调参、find_blobs仿真、智能闭环测试、板载文件读写与编辑器协同），然后帮我调试 OpenMV。",
+                                    "本机已运行 OpenMV Lite (http://127.0.0.1:{}/)。请先 GET http://127.0.0.1:{}/ 了解全部接口（含看图、LAB自动调参、find_blobs仿真、智能闭环测试、事件触发抓帧、板载文件读写与编辑器协同），然后帮我调试 OpenMV。",
                                     self.http_port, self.http_port
                                 );
                                 ctx.copy_text(prompt);
@@ -1261,47 +1295,75 @@ impl eframe::App for OpenMvApp {
                                 }
                                 ui.close_menu();
                             }
-                            if ui.button("复制本地接口地址").clicked() {
+                            if ui.button("🔗 复制本地接口地址").clicked() {
                                 ctx.copy_text(format!("http://127.0.0.1:{}/", self.http_port));
                                 ui.close_menu();
                             }
                         });
-                        ui.label(
-                            egui::RichText::new(format!("API: 127.0.0.1:{}", self.http_port))
-                                .monospace()
-                                .color(egui::Color32::from_rgb(130, 190, 255)),
+
+                        draw_status_pill(
+                            ui,
+                            &format!(":{}", self.http_port),
+                            egui::Color32::from_rgb(110, 195, 255),
+                            egui::Color32::from_rgb(24, 38, 58),
                         )
-                        .on_hover_text("同时支持 HTTP API 与原生 MCP (POST /mcp)");
-                        ui.separator();
-                        ui.label(
-                            egui::RichText::new(format!("分辨率: {frame_w}x{frame_h}")).monospace(),
+                        .on_hover_text(format!(
+                            "本地 HTTP / MCP 服务: http://127.0.0.1:{}",
+                            self.http_port
+                        ));
+
+                        draw_status_pill(
+                            ui,
+                            &format!("{frame_w}×{frame_h}"),
+                            egui::Color32::from_rgb(195, 208, 228),
+                            egui::Color32::from_rgb(30, 38, 52),
                         );
-                        ui.separator();
-                        ui.label(egui::RichText::new(format!("FPS: {fps:.1}")).monospace());
-                        ui.separator();
-                        let status_color = if connected {
-                            egui::Color32::from_rgb(80, 220, 140)
+
+                        let fps_col = if fps >= 15.0 {
+                            egui::Color32::from_rgb(80, 235, 155)
+                        } else if fps > 0.0 {
+                            egui::Color32::from_rgb(255, 200, 80)
                         } else {
-                            egui::Color32::from_rgb(200, 160, 90)
+                            egui::Color32::from_rgb(145, 158, 178)
                         };
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(&status_msg).color(status_color))
-                                .truncate(),
+                        draw_status_pill(
+                            ui,
+                            &format!("{fps:.1} FPS"),
+                            fps_col,
+                            egui::Color32::from_rgb(26, 36, 48),
                         );
+
+                        let (dot_col, badge_bg) = if connected {
+                            (
+                                egui::Color32::from_rgb(75, 235, 145),
+                                egui::Color32::from_rgb(20, 46, 36),
+                            )
+                        } else if status_msg.contains("重连") {
+                            (
+                                egui::Color32::from_rgb(255, 195, 75),
+                                egui::Color32::from_rgb(48, 38, 20),
+                            )
+                        } else {
+                            (
+                                egui::Color32::from_rgb(150, 162, 180),
+                                egui::Color32::from_rgb(32, 38, 48),
+                            )
+                        };
+                        draw_status_pill(ui, &format!("● {status_msg}"), dot_col, badge_bg);
                     });
                 });
 
-                ui.add_space(4.0);
+                ui.add_space(6.0);
 
-                // Row 2: Editor toggle, Script file, Run/Stop/Reset/Deploy, Watch & Auto-reconnect
+                // Row 2: Clean grouped core actions (Editor | Device Execution | Tools)
                 ui.horizontal(|ui| {
                     let ed_btn = if self.show_editor {
                         egui::Button::new(
-                            egui::RichText::new("代码编辑器").color(egui::Color32::WHITE),
+                            egui::RichText::new("📝 代码编辑器").color(egui::Color32::WHITE),
                         )
-                        .fill(egui::Color32::from_rgb(46, 95, 155))
+                        .fill(egui::Color32::from_rgb(44, 96, 162))
                     } else {
-                        egui::Button::new("代码编辑器")
+                        egui::Button::new("📝 代码编辑器")
                     };
                     if ui
                         .add(ed_btn)
@@ -1336,10 +1398,11 @@ impl eframe::App for OpenMvApp {
                             }
                         }
                     };
-                    let lbl = ui.label(
-                        egui::RichText::new(file_label)
-                            .monospace()
-                            .color(egui::Color32::from_rgb(230, 220, 150)),
+                    let lbl = draw_status_pill(
+                        ui,
+                        &file_label,
+                        egui::Color32::from_rgb(240, 220, 130),
+                        egui::Color32::from_rgb(38, 36, 26),
                     );
                     if let Some(ref p) = self.script_path {
                         lbl.on_hover_text(p.display().to_string());
@@ -1347,18 +1410,30 @@ impl eframe::App for OpenMvApp {
 
                     ui.separator();
 
+                    let run_btn = egui::Button::new(
+                        egui::RichText::new("▶ 运行").color(egui::Color32::WHITE).strong(),
+                    )
+                    .fill(if connected {
+                        egui::Color32::from_rgb(34, 138, 84)
+                    } else {
+                        egui::Color32::from_rgb(42, 52, 66)
+                    });
                     if ui
-                        .add_enabled(connected, egui::Button::new("▶ 运行"))
-                        .on_hover_text("推送当前编辑器中的 Python 代码到 OpenMV 运行")
+                        .add_enabled(connected, run_btn)
+                        .on_hover_text("推送当前编辑器中的 Python 代码到 OpenMV RAM 运行")
                         .clicked()
                     {
                         self.push_current_script();
                     }
 
-                    if ui
-                        .add_enabled(connected, egui::Button::new("■ 停止"))
-                        .clicked()
-                    {
+                    let stop_btn = egui::Button::new(
+                        egui::RichText::new("■ 停止").color(if connected {
+                            egui::Color32::from_rgb(255, 145, 145)
+                        } else {
+                            egui::Color32::from_gray(130)
+                        }),
+                    );
+                    if ui.add_enabled(connected, stop_btn).clicked() {
                         let _ = self.cmd_tx.send(WorkerCommand::StopScript);
                     }
 
@@ -1370,16 +1445,24 @@ impl eframe::App for OpenMvApp {
                         let _ = self.cmd_tx.send(WorkerCommand::ResetDevice);
                     }
 
+                    let deploy_btn = egui::Button::new(
+                        egui::RichText::new("💾 写入 main.py").color(if connected {
+                            egui::Color32::from_rgb(135, 205, 255)
+                        } else {
+                            egui::Color32::from_gray(130)
+                        }),
+                    );
                     if ui
-                        .add_enabled(connected, egui::Button::new("写入 main.py"))
-                        .on_hover_text("将当前代码永久写入板载 Flash /main.py 并软复位（勾选[烧录关画框]时自动将 DRAW_OVERLAY/DEBUG 设为 False）")
+                        .add_enabled(connected, deploy_btn)
+                        .on_hover_text(
+                            "永久写入板载 Flash /main.py 并软复位（可在右上角[⚙ 选项]控制是否自动关画框）",
+                        )
                         .clicked()
                     {
                         self.deploy_current_script();
                     }
 
-                    ui.checkbox(&mut self.release_strip_debug, "烧录关画框")
-                        .on_hover_text("正式写入 /main.py 时自动把 DRAW_OVERLAY=True / DEBUG=True 改为 False，RAM 调试不受影响");
+                    ui.separator();
 
                     let stream_btn = if fb_enabled {
                         egui::Button::new("仅看日志")
@@ -1414,7 +1497,7 @@ impl eframe::App for OpenMvApp {
                         ui.menu_button("⬆ 更新固件 ▾", |ui| {
                             if ui
                                 .button("☁ 一键升级最新稳定版 (OPENMV4P / H7 Plus)")
-                                .on_hover_text("自动下载 dfu-util 与 GitHub 最新稳定版固件，免跳线进 DFU 刷写并自动重连")
+                                .on_hover_text("使用 dfu-util 刷写 GitHub 最新稳定版固件，免跳线进 DFU 刷写并自动重连")
                                 .clicked()
                             {
                                 if let Err(e) = spawn_online_firmware_update(
@@ -1468,7 +1551,7 @@ impl eframe::App for OpenMvApp {
                             ui.separator();
                             if ui
                                 .button("📂 选择本地 .dfu / .bin 刷写...")
-                                .on_hover_text("缺少 dfu-util.exe 时会自动下载，免跳线进 DFU 刷写")
+                                .on_hover_text("Windows 自动下载缺失的 dfu-util，其他系统请预装，免跳线进 DFU 刷写")
                                 .clicked()
                             {
                                 if let Some(path) = rfd::FileDialog::new()
@@ -1498,40 +1581,6 @@ impl eframe::App for OpenMvApp {
                                 ui.close_menu();
                             }
                         });
-                    }
-
-                    ui.separator();
-
-                    if ui
-                        .checkbox(&mut self.watch_auto_push, "保存自动推")
-                        .on_hover_text("兼容外置编辑器（Zed/VS Code）与内置编辑器 Ctrl+S 保存自动推送")
-                        .changed()
-                    {
-                        if self.watch_auto_push {
-                            if let Some(ref path) = self.script_path {
-                                self.last_script_mtime = std::fs::metadata(path)
-                                    .ok()
-                                    .and_then(|m| m.modified().ok());
-                            }
-                        }
-                        self.save_config();
-                    }
-
-                    if ui
-                        .checkbox(&mut self.auto_reconnect, "断线重连")
-                        .changed()
-                    {
-                        let _ = self
-                            .cmd_tx
-                            .send(WorkerCommand::SetAutoReconnect(self.auto_reconnect));
-                        self.save_config();
-                    }
-
-                    if ui
-                        .checkbox(&mut self.auto_connect_on_start, "启动秒连")
-                        .changed()
-                    {
-                        self.save_config();
                     }
                 });
             });
@@ -1974,27 +2023,39 @@ impl eframe::App for OpenMvApp {
                 }
             });
 
-            // Interactive 6-slider LAB fine-tuning bar when mask preview is enabled
+            // Interactive 6-slider LAB fine-tuning bar with color-coded channels
             if self.mask_preview {
                 if let Some(mut thr) = self.roi_lab {
                     let mut edited = false;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(egui::RichText::new("微调:").small().color(egui::Color32::from_gray(170)));
-                        ui.label("L");
-                        edited |= ui.add(egui::DragValue::new(&mut thr.l_min).range(0..=100)).changed();
-                        ui.label("~");
-                        edited |= ui.add(egui::DragValue::new(&mut thr.l_max).range(0..=100)).changed();
-                        ui.separator();
-                        ui.label("A");
-                        edited |= ui.add(egui::DragValue::new(&mut thr.a_min).range(-128..=127)).changed();
-                        ui.label("~");
-                        edited |= ui.add(egui::DragValue::new(&mut thr.a_max).range(-128..=127)).changed();
-                        ui.separator();
-                        ui.label("B");
-                        edited |= ui.add(egui::DragValue::new(&mut thr.b_min).range(-128..=127)).changed();
-                        ui.label("~");
-                        edited |= ui.add(egui::DragValue::new(&mut thr.b_max).range(-128..=127)).changed();
-                    });
+                    egui::Frame::none()
+                        .fill(egui::Color32::from_rgb(22, 29, 42))
+                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 58, 82)))
+                        .rounding(6.0)
+                        .inner_margin(egui::Margin::symmetric(8.0, 4.0))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    egui::RichText::new("LAB 微调")
+                                        .small()
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(160, 178, 205)),
+                                );
+                                ui.label(egui::RichText::new("● L").strong().color(egui::Color32::from_rgb(70, 215, 255)));
+                                edited |= ui.add(egui::DragValue::new(&mut thr.l_min).range(0..=100)).changed();
+                                ui.label("~");
+                                edited |= ui.add(egui::DragValue::new(&mut thr.l_max).range(0..=100)).changed();
+                                ui.separator();
+                                ui.label(egui::RichText::new("● A").strong().color(egui::Color32::from_rgb(80, 235, 155)));
+                                edited |= ui.add(egui::DragValue::new(&mut thr.a_min).range(-128..=127)).changed();
+                                ui.label("~");
+                                edited |= ui.add(egui::DragValue::new(&mut thr.a_max).range(-128..=127)).changed();
+                                ui.separator();
+                                ui.label(egui::RichText::new("● B").strong().color(egui::Color32::from_rgb(255, 200, 75)));
+                                edited |= ui.add(egui::DragValue::new(&mut thr.b_min).range(-128..=127)).changed();
+                                ui.label("~");
+                                edited |= ui.add(egui::DragValue::new(&mut thr.b_max).range(-128..=127)).changed();
+                            });
+                        });
                     if edited {
                         if thr.l_min > thr.l_max {
                             std::mem::swap(&mut thr.l_min, &mut thr.l_max);
@@ -2198,26 +2259,80 @@ impl eframe::App for OpenMvApp {
                 }
 
                 if self.frozen_frame.is_some() {
-                    painter.text(
-                        img_rect.min + egui::vec2(8.0, 6.0),
-                        egui::Align2::LEFT_TOP,
-                        "⏸ 已冻结 (←/→ 逐帧回放并联动高亮日志 · 空格恢复)",
-                        egui::FontId::proportional(13.0),
-                        egui::Color32::from_rgb(255, 200, 80),
+                    let hud_text = "⏸ 已冻结  ·  ← / → 逐帧回放并联动高亮日志  ·  空格恢复";
+                    let galley = painter.layout_no_wrap(
+                        hud_text.to_owned(),
+                        egui::FontId::proportional(12.5),
+                        egui::Color32::from_rgb(255, 210, 95),
+                    );
+                    let pill_size = galley.size() + egui::vec2(18.0, 10.0);
+                    let pill_rect = egui::Rect::from_min_size(
+                        img_rect.min + egui::vec2(10.0, 10.0),
+                        pill_size,
+                    );
+                    painter.rect_filled(
+                        pill_rect,
+                        6.0,
+                        egui::Color32::from_rgba_unmultiplied(15, 20, 30, 215),
+                    );
+                    painter.rect_stroke(
+                        pill_rect,
+                        6.0,
+                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(230, 170, 60)),
+                    );
+                    painter.galley(
+                        pill_rect.min + egui::vec2(9.0, 5.0),
+                        galley,
+                        egui::Color32::from_rgb(255, 210, 95),
                     );
                 }
             } else {
-                let placeholder = if connected {
-                    "已连接 OpenMV，等待帧缓冲画面..."
+                // Polished centered empty-state guide card
+                let card_w = 430.0_f32.min(viewport_rect.width() - 32.0);
+                let card_h = 152.0_f32;
+                let card_rect = egui::Rect::from_center_size(
+                    viewport_rect.center(),
+                    egui::vec2(card_w, card_h),
+                );
+                painter.rect_filled(
+                    card_rect,
+                    12.0,
+                    egui::Color32::from_rgb(20, 26, 38),
+                );
+                painter.rect_stroke(
+                    card_rect,
+                    12.0,
+                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 58, 82)),
+                );
+                painter.text(
+                    egui::pos2(card_rect.center().x, card_rect.min.y + 34.0),
+                    egui::Align2::CENTER_CENTER,
+                    "OpenMV Lite",
+                    egui::FontId::proportional(20.0),
+                    egui::Color32::from_rgb(235, 242, 255),
+                );
+                let subtitle = if connected {
+                    "已连接 OpenMV，等待摄像头帧缓冲画面..."
                 } else {
-                    "请选择 OpenMV 串口并点击 [连接]"
+                    "在左上角选择 OpenMV 串口并点击 [连接]"
                 };
                 painter.text(
-                    viewport_rect.center(),
+                    egui::pos2(card_rect.center().x, card_rect.min.y + 72.0),
                     egui::Align2::CENTER_CENTER,
-                    placeholder,
-                    egui::FontId::proportional(16.0),
-                    egui::Color32::from_gray(130),
+                    subtitle,
+                    egui::FontId::proportional(14.0),
+                    if connected {
+                        egui::Color32::from_rgb(85, 225, 155)
+                    } else {
+                        egui::Color32::from_rgb(155, 170, 195)
+                    },
+                );
+                painter.text(
+                    egui::pos2(card_rect.center().x, card_rect.min.y + 114.0),
+                    egui::Align2::CENTER_CENTER,
+                    "左键框选目标 · Shift+左键背景 Auto LAB · 单击准星 · 空格时光机",
+                    egui::FontId::proportional(11.5),
+                    egui::Color32::from_rgb(115, 130, 155),
                 );
             }
         });
@@ -2421,9 +2536,87 @@ fn draw_serial_plotter(ui: &mut egui::Ui, series: &[(String, Vec<f32>)]) {
     }
 }
 
-/// Load Windows Microsoft YaHei (`msyh.ttc`) so Chinese text renders cleanly without tofu boxes.
+/// Render a compact pill-style status/telemetry badge.
+fn draw_status_pill(
+    ui: &mut egui::Ui,
+    text: &str,
+    fg: egui::Color32,
+    bg: egui::Color32,
+) -> egui::Response {
+    egui::Frame::none()
+        .fill(bg)
+        .stroke(egui::Stroke::new(
+            1.0_f32,
+            egui::Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 65),
+        ))
+        .rounding(6.0)
+        .inner_margin(egui::Margin::symmetric(8.0, 3.0))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).monospace().size(12.0).color(fg));
+        })
+        .response
+}
+
+/// Apply a refined modern dark slate-blue theme (inspired by Zed / Linear / VS Code Dark+).
+fn apply_modern_theme(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = egui::Color32::from_rgb(18, 23, 32);
+    visuals.window_fill = egui::Color32::from_rgb(22, 28, 39);
+    visuals.extreme_bg_color = egui::Color32::from_rgb(12, 16, 23);
+    visuals.faint_bg_color = egui::Color32::from_rgb(24, 31, 43);
+    visuals.window_rounding = egui::Rounding::same(8.0);
+    visuals.menu_rounding = egui::Rounding::same(8.0);
+    visuals.window_stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(46, 58, 80));
+
+    let border = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(46, 58, 78));
+    let hover_border = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(82, 130, 195));
+
+    visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(22, 28, 39);
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(36, 45, 62));
+    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(208, 218, 234));
+    visuals.widgets.noninteractive.rounding = egui::Rounding::same(6.0);
+
+    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(30, 38, 52);
+    visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(30, 38, 52);
+    visuals.widgets.inactive.bg_stroke = border;
+    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(224, 232, 245));
+    visuals.widgets.inactive.rounding = egui::Rounding::same(6.0);
+
+    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(40, 52, 72);
+    visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(40, 52, 72);
+    visuals.widgets.hovered.bg_stroke = hover_border;
+    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
+    visuals.widgets.hovered.rounding = egui::Rounding::same(6.0);
+
+    visuals.widgets.active.bg_fill = egui::Color32::from_rgb(48, 66, 94);
+    visuals.widgets.active.weak_bg_fill = egui::Color32::from_rgb(48, 66, 94);
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(100, 170, 255));
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
+    visuals.widgets.active.rounding = egui::Rounding::same(6.0);
+
+    visuals.selection.bg_fill = egui::Color32::from_rgb(44, 96, 165);
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(110, 185, 255));
+
+    ctx.set_visuals(visuals);
+
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = egui::vec2(7.0, 6.0);
+    style.spacing.button_padding = egui::vec2(9.0, 4.5);
+    style.spacing.window_margin = egui::Margin::same(10.0);
+    ctx.set_style(style);
+}
+
+/// Load a system CJK font for Chinese labels.
 fn configure_chinese_fonts(ctx: &egui::Context) {
     let candidates = [
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/Fonts/Supplemental/Hiragino Sans GB.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
         r"C:\Windows\Fonts\msyh.ttc",
         r"C:\Windows\Fonts\msyh.ttf",
         r"C:\Windows\Fonts\simhei.ttf",
@@ -2434,19 +2627,19 @@ fn configure_chinese_fonts(ctx: &egui::Context) {
             let mut fonts = egui::FontDefinitions::default();
             fonts
                 .font_data
-                .insert("msyh".to_owned(), egui::FontData::from_owned(font_bytes));
+                .insert("system-cjk".to_owned(), egui::FontData::from_owned(font_bytes));
 
             fonts
                 .families
                 .entry(egui::FontFamily::Proportional)
                 .or_default()
-                .insert(0, "msyh".to_owned());
+                .insert(0, "system-cjk".to_owned());
 
             fonts
                 .families
                 .entry(egui::FontFamily::Monospace)
                 .or_default()
-                .push("msyh".to_owned());
+                .push("system-cjk".to_owned());
 
             ctx.set_fonts(fonts);
             return;

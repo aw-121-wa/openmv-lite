@@ -8,15 +8,23 @@
 
 [![M8ven Score](https://m8ven.ai/badge/mcp/aw-121-wa-openmv-lite-vnhuu3?v=e1eaa9259c48ba2ca18442cb2043ec83)](https://m8ven.ai/mcp/aw-121-wa-openmv-lite-vnhuu3?s=readme)
 
-A lightweight (~7 MB single-file), low-latency **pure-Rust Windows companion client for OpenMV cameras**, built with `eframe/egui`, `serialport`, `image`, and `tiny_http` (statically linked CRT, zero external runtime dependencies).
+A lightweight (~7 MB single-file), low-latency **pure-Rust companion client for OpenMV cameras**, built with `eframe/egui`, `serialport`, `image`, and `tiny_http` (static CRT on Windows).
 
 Designed as a fast field-debugging companion alongside the official OpenMV IDE, **OpenMV Lite** focuses on **AI-assisted vision tuning** and **robotics competition workflows** — featuring **21 native MCP tools**, **43 concurrent local HTTP endpoints**, PC-side `find_blobs()` simulation, background-suppressed Auto LAB, 240-frame time-machine replay synced with millisecond logs, and jumperless DFU firmware updates.
 
 ---
 
-## Highlights (v0.4.0)
+## Installation
 
-- **Single Portable Executable (~7 MB)**: Pure Rust with `+crt-static` — no Qt, Python, OpenCV, or FFmpeg required. Download `openmv-lite.exe` and run.
+Download from [Releases](https://github.com/aw-121-wa/openmv-lite/releases/latest) into a writable folder for settings and cached firmware.
+
+- Windows x64 — run `openmv-lite-windows-x64.exe`.
+- Linux x64 — run `chmod +x openmv-lite-linux-x64 && ./openmv-lite-linux-x64`. Check serial port permissions. On Ubuntu install `fonts-noto-cjk` for Chinese labels. Online firmware updates need `curl`, `dfu-util` and either `bsdtar` or `unzip`.
+- macOS — choose `openmv-lite-macos-arm64` for Apple Silicon or `openmv-lite-macos-x64` for Intel. On Apple Silicon run `chmod +x openmv-lite-macos-arm64 && ./openmv-lite-macos-arm64`. Binaries are unnotarized. Run `brew install dfu-util` before updating firmware.
+
+## Highlights (v0.4.1)
+
+- **Windows Portable Executable (~7 MB)**: Pure Rust with `+crt-static` — no Qt, Python, OpenCV, or FFmpeg required. Download `openmv-lite-windows-x64.exe` and run.
 - **Native OpenMV Protocol V2 & Legacy USBDBG Support**:
   - Full pure-Rust implementation of **OpenMV v5.0+ Protocol V2** (`0xD5AA` framing, CRC16/CRC32, multi-channel I/O, automatic resync on soft reboot / `NAK` / timeout) with automatic fallback to **v4.x USBDBG**;
   - **Seamless Single-USB Hot-Plug**: 400ms silent background auto-reconnect without modal popups or clearing existing logs/frames.
@@ -35,7 +43,7 @@ Designed as a fast field-debugging companion alongside the official OpenMV IDE, 
   - Optional **`Strip Debug on Deploy`** automatically flips `DRAW_OVERLAY = True` / `DEBUG = True` to `False` when flashing `/main.py` while keeping RAM debugging untouched;
   - **`Logs Only`** mode disables USB framebuffer streaming (`fb_enable(false)`) so you can measure near-offline FPS over USB.
 - **Jumperless Online DFU Firmware Updater**:
-  - Software-jumps into DFU via `SYS_BOOT (0x11)`, auto-caches official `dfu-util.exe` (173 KB), optionally pulls the latest official OpenMV GitHub Release (`OPENMV4P` / `OPENMV4`), flashes, reboots, and auto-reconnects.
+  - Software-jumps into DFU via `SYS_BOOT (0x11)`, on Windows auto-caches official `dfu-util.exe` (173 KB), optionally pulls the latest official OpenMV GitHub Release (`OPENMV4P` / `OPENMV4`), flashes, reboots, and auto-reconnects.
 - **Built-in Python Editor, Templates & Onboard File Manager**:
   - Syntax-highlighted editor with bidirectional human + AI co-editing (`/editor`), ready-to-run templates (Blob+UART, AprilTag, Line Regression), and a visual Flash/SD file manager.
 
@@ -51,7 +59,7 @@ OpenMV Lite speaks standard **MCP (Model Context Protocol) JSON-RPC 2.0** and re
   {
     "mcpServers": {
       "openmv-lite": {
-        "command": "D:\\path\\to\\openmv-lite.exe",
+        "command": "D:\\path\\to\\openmv-lite-windows-x64.exe",
         "args": ["--mcp", "--http-port", "18080"]
       }
     }

@@ -6,13 +6,21 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Built%20with-Pure%20Rust-orange.svg)](https://www.rust-lang.org/)
 
-一个极简、低延迟、单文件（~7 MB）的 **OpenMV 原生 Windows 客户端**，使用纯 Rust（`eframe/egui` + `serialport` + `image` + `tiny_http`）静态编译，零外部运行库依赖。面向**高频现场调试**与 **AI Agent 自动化视觉调参**，内置 **21 个原生 MCP 工具**与 **43 个并发 HTTP 接口**，让 Claude / Cursor / Antigravity / Codex 等 AI 能够直接看图、自动计算 LAB 阈值、本地仿真 `find_blobs`、捕获偶发丢识别瞬间并完成闭环测试。
+一个极简、低延迟、单文件（~7 MB）的 **OpenMV 原生 客户端**，使用纯 Rust（`eframe/egui` + `serialport` + `image` + `tiny_http`）编写，支持 Windows、Linux 和 macOS。面向**高频现场调试**与 **AI Agent 自动化视觉调参**，内置 **21 个原生 MCP 工具**与 **43 个并发 HTTP 接口**，让 Claude / Cursor / Antigravity / Codex 等 AI 能够直接看图、自动计算 LAB 阈值、本地仿真 `find_blobs`、捕获偶发丢识别瞬间并完成闭环测试。
 
 ---
 
-## 核心特性（v0.4.0）
+## 安装
 
-- **单文件零依赖**：纯 Rust 静态链接 Windows CRT（`+crt-static`），无需 Qt / Python / OpenCV / FFmpeg，下载 `openmv-lite.exe` 双击即用。
+从 [Releases](https://github.com/aw-121-wa/openmv-lite/releases/latest) 下载到可写目录，程序会在旁边保存配置和固件缓存。
+
+- Windows x64 双击 `openmv-lite-windows-x64.exe`。
+- Linux x64 运行 `chmod +x openmv-lite-linux-x64 && ./openmv-lite-linux-x64`。Ubuntu 建议安装 `fonts-noto-cjk`，确认账号有串口访问权限。在线升级需要 `curl`、`unzip` 或 `bsdtar` 解压工具以及 `dfu-util`。
+- macOS 苹果芯片选 `openmv-lite-macos-arm64`，Intel 选 `openmv-lite-macos-x64`。以苹果芯片为例，运行 `chmod +x openmv-lite-macos-arm64 && ./openmv-lite-macos-arm64`。二进制未经公证。升级固件前运行 `brew install dfu-util`。
+
+## 核心特性（v0.4.1）
+
+- **Windows 单文件**：纯 Rust 静态链接 Windows CRT（`+crt-static`），无需 Qt / Python / OpenCV / FFmpeg，下载 `openmv-lite-windows-x64.exe` 双击即用。
 - **双协议自动兼容与异常自愈**：
   - 完整实现 **OpenMV v5.0+ Protocol V2**（`0xD5AA` 帧头、CRC16/CRC32、多通道、软重启与 `NAK`/超时自动重同步）并兼容 **v4.x 旧版 USBDBG**；
   - **单 USB 口无感热拔插**：400ms 后台静默重连，拔线不弹窗、不清空已有日志与画面，插回 1 秒内恢复。
@@ -34,7 +42,7 @@
   - 勾选 **`烧录关画框`** 后，点击 `[写入 main.py]` 自动将 `DRAW_OVERLAY = True` / `DEBUG = True` 设为 `False` 烧录至板载 Flash，RAM 调试代码不受影响；
   - 点击 **`仅看日志`**（`POST /stream?enable=0`）暂停 USB 图传，插着 USB 即可测出接近脱机的真实 FPS。
 - **免跳线一键在线更新固件（`⬆ 更新固件 ▾`）**：
-  - 自动缓存官方 `dfu-util.exe`（173 KB）并支持一键拉取 GitHub 最新稳定版/开发版官方固件，通过 `SYS_BOOT` 免跳线进 DFU 刷写并自动重连。
+  - Windows 自动缓存官方 `dfu-util.exe`（173 KB）并支持一键拉取 GitHub 最新稳定版/开发版官方固件，通过 `SYS_BOOT` 免跳线进 DFU 刷写并自动重连。
 - **内置代码编辑器 + 常用模板 + 板载文件管理器**：
   - Python 语法高亮、人机+AI 双向实时协同（`/editor`）、内置电赛模板（色块+UART 封包、AprilTag、巡线线性回归）与 **`📁 板载文件`** 可视化管理窗口。
 
@@ -48,7 +56,7 @@
 {
   "mcpServers": {
     "openmv-lite": {
-      "command": "D:\\path\\to\\openmv-lite.exe",
+      "command": "D:\\path\\to\\openmv-lite-windows-x64.exe",
       "args": ["--mcp", "--http-port", "18080"]
     }
   }
@@ -80,7 +88,7 @@
 cargo build --release
 ```
 
-多块 OpenMV 同时调试可指定端口：`openmv-lite.exe --http-port 18081`
+多块 OpenMV 同时调试可指定端口：`openmv-lite-windows-x64.exe --http-port 18081`
 
 ## License
 
