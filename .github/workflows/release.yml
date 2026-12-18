@@ -1,7 +1,15 @@
 name: Release
 on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (vX.Y.Z)
+        required: true
+        type: string
   push:
     tags: ['v*']
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 permissions:
   contents: read
 jobs:
@@ -26,6 +34,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libudev-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev pkg-config
       - run: rustup target add ${{ matrix.target }}
@@ -51,6 +61,6 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "OpenMV Lite $GITHUB_REF_NAME" --generate-notes \
+          gh release create "$RELEASE_TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "OpenMV Lite $RELEASE_TAG" --generate-notes \
             --notes "Windows x64, Linux x64, macOS Apple Silicon and Intel. On Linux and macOS run chmod +x on the downloaded file and install dfu-util for firmware updates. See README for setup."
