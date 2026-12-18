@@ -6,6 +6,8 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Built%20with-Pure%20Rust-orange.svg)](https://www.rust-lang.org/)
 
+[![M8ven Score](https://m8ven.ai/badge/mcp/aw-121-wa-openmv-lite-vnhuu3?v=e1eaa9259c48ba2ca18442cb2043ec83)](https://m8ven.ai/mcp/aw-121-wa-openmv-lite-vnhuu3?s=readme)
+
 A lightweight (~7 MB single-file), low-latency **pure-Rust Windows companion client for OpenMV cameras**, built with `eframe/egui`, `serialport`, `image`, and `tiny_http` (statically linked CRT, zero external runtime dependencies).
 
 Designed as a fast field-debugging companion alongside the official OpenMV IDE, **OpenMV Lite** focuses on **AI-assisted vision tuning** and **robotics competition workflows** — featuring **21 native MCP tools**, **43 concurrent local HTTP endpoints**, PC-side `find_blobs()` simulation, background-suppressed Auto LAB, 240-frame time-machine replay synced with millisecond logs, and jumperless DFU firmware updates.
