@@ -1,7 +1,7 @@
 use eframe::egui;
 use egui::text::{LayoutJob, TextFormat};
 
-pub const DEFAULT_OPENMV_SCRIPT: &str = r#"# OpenMV Lite 示例脚本 (兼容 v5.0+ / v4.x)
+pub const DEFAULT_OPENMV_SCRIPT: &str = r#"# VisionLink 示例脚本 (兼容 v5.0+ / v4.x)
 import time
 try:
     import csi
@@ -186,13 +186,13 @@ pub fn highlight_python(text: &str, font_size: f32) -> LayoutJob {
     let mut job = LayoutJob::default();
     let font_id = egui::FontId::monospace(font_size);
 
-    let fmt_default = TextFormat::simple(font_id.clone(), egui::Color32::from_rgb(224, 232, 245));
-    let fmt_kw = TextFormat::simple(font_id.clone(), egui::Color32::from_rgb(198, 130, 255));
-    let fmt_builtin = TextFormat::simple(font_id.clone(), egui::Color32::from_rgb(95, 195, 255));
-    let fmt_str = TextFormat::simple(font_id.clone(), egui::Color32::from_rgb(135, 225, 145));
-    let fmt_num = TextFormat::simple(font_id.clone(), egui::Color32::from_rgb(255, 195, 105));
-    let fmt_comment = TextFormat::simple(font_id.clone(), egui::Color32::from_rgb(115, 130, 150));
-    let fmt_punct = TextFormat::simple(font_id, egui::Color32::from_rgb(165, 180, 200));
+    let fmt_default = TextFormat::simple(font_id.clone(), egui::Color32::from_rgb(220, 220, 220));
+    let fmt_kw = TextFormat::simple(font_id.clone(), egui::Color32::from_rgb(197, 158, 190));
+    let fmt_builtin = TextFormat::simple(font_id.clone(), egui::Color32::from_rgb(154, 193, 214));
+    let fmt_str = TextFormat::simple(font_id.clone(), egui::Color32::from_rgb(178, 200, 166));
+    let fmt_num = TextFormat::simple(font_id.clone(), egui::Color32::from_rgb(214, 182, 147));
+    let fmt_comment = TextFormat::simple(font_id.clone(), egui::Color32::from_rgb(146, 146, 146));
+    let fmt_punct = TextFormat::simple(font_id, egui::Color32::from_rgb(188, 188, 188));
 
     let bytes = text.as_bytes();
     let len = bytes.len();
@@ -323,9 +323,9 @@ pub fn show_python_editor(ui: &mut egui::Ui, code: &mut String) -> bool {
 
                 ui.separator();
 
-                let mut layouter = |ui: &egui::Ui, string: &str, wrap_width: f32| {
+                let mut layouter = |ui: &egui::Ui, string: &str, _wrap_width: f32| {
                     let mut job = highlight_python(string, font_size);
-                    job.wrap.max_width = wrap_width;
+                    job.wrap.max_width = f32::INFINITY;
                     ui.fonts(|f| f.layout_job(job))
                 };
 
@@ -335,6 +335,7 @@ pub fn show_python_editor(ui: &mut egui::Ui, code: &mut String) -> bool {
                         .id_source("builtin_py_textedit")
                         .code_editor()
                         .desired_width(avail_w)
+                        .frame(false)
                         .desired_rows(28)
                         .lock_focus(true)
                         .layouter(&mut layouter),

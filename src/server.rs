@@ -770,14 +770,14 @@ fn parse_threshold_from_query(
 
 fn api_manifest_json(bind_addr: &str) -> serde_json::Value {
     serde_json::json!({
-        "name": "openmv-lite",
+        "name": "visionlink",
         "version": env!("CARGO_PKG_VERSION"),
         "base_url": format!("http://{bind_addr}"),
         "mcp_http_endpoint": format!("http://{bind_addr}/mcp"),
-        "mcp_stdio_command": if cfg!(windows) { "openmv-lite.exe --mcp" } else { "openmv-lite --mcp" },
+        "mcp_stdio_command": if cfg!(windows) { "visionlink.exe --mcp" } else { "visionlink --mcp" },
         "endpoints": [
             { "method": "GET",  "path": "/",               "desc": "Self-describing API manifest (also GET /api)" },
-            { "method": "POST", "path": "/mcp",            "desc": "Native MCP JSON-RPC 2.0 endpoint (21 AI tools with inline image/jpeg)" },
+            { "method": "POST", "path": "/mcp",            "desc": "Native MCP JSON-RPC 2.0 endpoint (device-specific tools with inline image/jpeg)" },
             { "method": "GET",  "path": "/ports",          "desc": "List serial ports (OpenMV VIDs prioritized)" },
             { "method": "POST", "path": "/connect",        "query": "port=COM8, baud=921600", "desc": "Connect to OpenMV" },
             { "method": "POST", "path": "/reconnect",      "query": "rerun=0|1", "desc": "Self-heal reconnect OpenMV (optionally auto-rerun last script)" },
@@ -833,6 +833,11 @@ fn handle_request(
     let full_url = request.url().to_owned();
     let (path, query) = parse_query_params(&full_url);
 
+    let board=shared.read().map(|s|s.board).unwrap_or_default();
+    if !board.route(path){
+        send_error(request,404,"Unavailable on this device page");
+        return;
+    }
     match (request.method(), path) {
         (&Method::Options, _) => {
             let resp = Response::empty(204)
@@ -852,7 +857,10 @@ fn handle_request(
         }
 
         (&Method::Get, "/") | (&Method::Get, "/api") => {
-            send_json(request, 200, &api_manifest_json(bind_addr));
+            let mut api=api_manifest_json(bind_addr);
+            api["device_page"]=serde_json::json!(board.name());
+            api["endpoints"].as_array_mut().unwrap().retain(|v|board.route(v["path"].as_str().unwrap_or("")));
+            send_json(request, 200, &api);
         }
 
         // Native Streamable HTTP MCP JSON-RPC 2.0 endpoint

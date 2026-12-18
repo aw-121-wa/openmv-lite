@@ -21,7 +21,7 @@ const CURL: &str = "curl";
 const DFU_UTIL_WIN64_URL: &str = "https://github.com/arduino/dfu-util/releases/download/v0.11-arduino6/dfu-util-0.11-arduino6-windows_amd64.tar.gz";
 const OPENMV_RELEASES_API: &str = "https://api.github.com/repos/openmv/openmv/releases?per_page=10";
 
-/// Locate `dfu-util.exe` next to `openmv-lite.exe` first, then fall back to `PATH`.
+/// Locate `dfu-util.exe` next to `visionlink.exe` first, then fall back to `PATH`.
 pub fn find_dfu_util() -> Option<PathBuf> {
     #[cfg(windows)]
     let dir = exe_dir();
@@ -90,7 +90,7 @@ pub fn ensure_dfu_util(_: &AppShared, _: Option<&egui::Context>) -> Result<PathB
 
 #[cfg(windows)]
 /// Ensure `dfu-util.exe` is available; if missing, automatically download the official
-/// Arduino `dfu-util` 0.11 static Windows binary (173 KB) next to `openmv-lite.exe`.
+/// Arduino `dfu-util` 0.11 static Windows binary (173 KB) next to `visionlink.exe`.
 pub fn ensure_dfu_util(shared: &AppShared, egui_ctx: Option<&egui::Context>) -> Result<PathBuf, String> {
     if let Some(existing) = find_dfu_util() {
         return Ok(existing);
@@ -175,7 +175,7 @@ fn fetch_official_firmware_dfu(
         "--max-time",
         "20",
         "-H",
-        "User-Agent: openmv-lite",
+        "User-Agent: visionlink",
         OPENMV_RELEASES_API,
     ]);
     #[cfg(windows)]

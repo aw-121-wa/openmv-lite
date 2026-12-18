@@ -2,9 +2,11 @@
 /promo
 /dataset
 openmv-lite*.json
+visionlink*.json
 openmv_latest.jpg
 openmv_burst.jpg
 openmv_mask.jpg
 *.log
 .DS_Store
 Thumbs.db
+lighting-*.json

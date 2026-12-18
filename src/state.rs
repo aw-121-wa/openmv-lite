@@ -156,6 +156,9 @@ pub enum WorkerCommand {
 
 /// Shared state protected by `Arc<RwLock<SharedState>>`.
 pub struct SharedState {
+    pub board: crate::workspace::Board,
+    pub maix: crate::maix::Device,
+    pub lighting: crate::lighting::Store,
     pub connected: bool,
     pub port_name: Option<String>,
     pub protocol_version: Option<String>,
@@ -163,6 +166,7 @@ pub struct SharedState {
     pub status_message: String,
     pub fps: f32,
     pub frame: Option<Arc<FrameData>>,
+    pub external_source: Option<&'static str>,
     pub prev_frame: Option<Arc<FrameData>>,
     /// Rolling 120-frame ring buffer ("Black-Box Time Machine") for instant rewind & frame-by-frame LAB tuning.
     pub frame_history: VecDeque<Arc<FrameData>>,
@@ -209,6 +213,9 @@ pub struct SharedState {
 impl Default for SharedState {
     fn default() -> Self {
         Self {
+            board: Default::default(),
+            maix: Default::default(),
+            lighting: Default::default(),
             connected: false,
             port_name: None,
             protocol_version: None,
@@ -216,6 +223,7 @@ impl Default for SharedState {
             status_message: "未连接".to_owned(),
             fps: 0.0,
             frame: None,
+            external_source: None,
             prev_frame: None,
             frame_history: VecDeque::with_capacity(MAX_HISTORY_FRAMES),
             anchor_frame: None,
@@ -251,6 +259,16 @@ impl Default for SharedState {
 }
 
 impl SharedState {
+    pub fn usb_takeover(&mut self) {
+        if self.external_source.take().is_some() {
+            self.frame = None;
+            self.prev_frame = None;
+            self.frame_history.clear();
+            self.anchor_frame = None;
+        }
+        self.connected = true;
+    }
+
     /// Push a single complete system/status log line.
     pub fn push_system_log(&mut self, msg: impl Into<String>) {
         self.push_line_internal(msg.into());

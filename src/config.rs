@@ -1,3 +1,4 @@
+use crate::workspace::Board;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -39,9 +40,9 @@ pub fn exe_dir() -> PathBuf {
 
 pub fn config_path(http_port: u16) -> PathBuf {
     let name = if http_port == DEFAULT_HTTP_PORT {
-        "openmv-lite.json".to_owned()
+        "visionlink.json".to_owned()
     } else {
-        format!("openmv-lite-{http_port}.json")
+        format!("visionlink-{http_port}.json")
     };
     exe_dir().join(name)
 }
@@ -66,12 +67,20 @@ impl AppConfig {
 #[derive(Clone, Debug)]
 pub struct CliOptions {
     pub http_port: u16,
+    pub board: Board,
     pub mcp_stdio: bool,
 }
 
 impl CliOptions {
     pub fn parse() -> Self {
-        let mut http_port = DEFAULT_HTTP_PORT;
+        let mut board = std::env::current_exe()
+            .ok()
+            .and_then(|p| {
+                let stem = p.file_stem()?.to_str()?;
+                Board::parse(stem.rsplit('-').next()?)
+            })
+            .unwrap_or_default();
+        let mut http_port = 0;
         let mut mcp_stdio = false;
         let args: Vec<String> = std::env::args().skip(1).collect();
         let mut i = 0;
@@ -82,6 +91,12 @@ impl CliOptions {
                         if val >= 1024 {
                             http_port = val;
                         }
+                        i += 1;
+                    }
+                }
+                "--device" => {
+                    if let Some(b) = args.get(i + 1).and_then(|v| Board::parse(v)) {
+                        board = b;
                         i += 1;
                     }
                 }
@@ -100,7 +115,12 @@ impl CliOptions {
             i += 1;
         }
         Self {
-            http_port,
+            board,
+            http_port: if http_port == 0 {
+                board.port()
+            } else {
+                http_port
+            },
             mcp_stdio,
         }
     }

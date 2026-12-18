@@ -20,17 +20,17 @@ jobs:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            asset: openmv-lite-windows-x64.exe
+            asset: visionlink-windows-x64.exe
             ext: .exe
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            asset: openmv-lite-linux-x64
+            asset: visionlink-linux-x64
           - os: macos-15
             target: aarch64-apple-darwin
-            asset: openmv-lite-macos-arm64
+            asset: visionlink-macos-arm64
           - os: macos-15-intel
             target: x86_64-apple-darwin
-            asset: openmv-lite-macos-x64
+            asset: visionlink-macos-x64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -42,7 +42,7 @@ jobs:
       - run: cargo test --locked --target ${{ matrix.target }}
       - run: cargo build --locked --release --target ${{ matrix.target }}
       - shell: bash
-        run: cp target/${{ matrix.target }}/release/openmv-lite${{ matrix.ext }} ${{ matrix.asset }}
+        run: cp target/${{ matrix.target }}/release/visionlink${{ matrix.ext }} ${{ matrix.asset }}
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
@@ -54,13 +54,34 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - run: python3 .github/workflows/package_windows.py dist
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$RELEASE_TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "OpenMV Lite $RELEASE_TAG" --generate-notes \
-            --notes "Windows x64, Linux x64, macOS Apple Silicon and Intel. On Linux and macOS run chmod +x on the downloaded file and install dfu-util for firmware updates. See README for setup."
+          flags=()
+          if [[ "$RELEASE_TAG" == *-* ]]; then flags+=(--prerelease); fi
+          cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          ## VisionLink · Windows x64
+          下载 **visionlink-windows-x64.exe** 双击即可使用。顶部可切换 OpenMV、K230 和 MaixCam。也可选一个对应设备的 ZIP，解压后按 START_HERE.txt 测试，无需重复下载。
+
+          | 设备 | 测试范围 |
+          | --- | --- |
+          | OpenMV | USB 串口、脚本运行、图像预览、LAB |
+          | K230 | CanMV MJPEG 或 JPG / PNG 导入，暂不支持原生 USB 控制，待真机验证 |
+          | MaixCam | 系统 OpenSSH、MaixPy 与图传。MaixCam 1 已验证 320×240 三帧回传；恢复桌面时可能触发板端自启应用 |
+
+          欢迎通过 [Issues](https://github.com/aw-121-wa/openmv-lite/issues) 反馈板型、固件版本、连接方式和复现步骤。请勿附密码或私密画面。
+
+          ## English
+          The Windows EXE includes all three workspaces. Optional ZIPs preselect one device. K230 supports MJPEG and offline images only. MaixCam SSH requires OpenSSH. On Linux and macOS, run chmod +x on the downloaded binary. macOS builds are not notarized.
+          NOTES
+          gh release create "$RELEASE_TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag "${flags[@]}" \
+            --title "VisionLink $RELEASE_TAG" --notes-file "$RUNNER_TEMP/notes.md"

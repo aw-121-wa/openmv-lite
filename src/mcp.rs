@@ -59,10 +59,11 @@ pub fn handle_mcp_jsonrpc(
             "result": {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {
-                    "tools": { "listChanged": false }
+                    "tools": { "listChanged": false },
+                    "resources": { "subscribe": false, "listChanged": false }
                 },
                 "serverInfo": {
-                    "name": "openmv-lite",
+                    "name": "visionlink",
                     "version": env!("CARGO_PKG_VERSION")
                 }
             }
@@ -74,11 +75,35 @@ pub fn handle_mcp_jsonrpc(
             "result": {}
         })),
 
+        "resources/list" => Some(json!({
+            "jsonrpc": "2.0", "id": id_val,
+            "result": { "resources": [
+                { "uri": "openmv://info", "name": "info", "mimeType": "application/json",
+                  "description": "Host connection and cached frame metadata. No device probe." },
+                { "uri": "openmv://frame/latest", "name": "frame", "mimeType": "image/jpeg",
+                  "description": "Last frame cached by Lite. May predate disconnect or reconnect." }
+            ] }
+        })),
+
+        "resources/templates/list" => Some(json!({
+            "jsonrpc": "2.0", "id": id_val, "result": { "resourceTemplates": [] }
+        })),
+
+        "resources/read" => {
+            let mut reply = match read_resource(shared, &params) {
+                Ok(content) => json!({ "result": { "contents": [content] } }),
+                Err(error) => json!({ "error": error }),
+            };
+            reply["jsonrpc"] = json!("2.0");
+            reply["id"] = id_val;
+            Some(reply)
+        }
+
         "tools/list" => Some(json!({
             "jsonrpc": "2.0",
             "id": id_val,
             "result": {
-                "tools": mcp_tool_definitions()
+                "tools": mcp_tool_definitions(shared.read().ok()?.board)
             }
         })),
 
@@ -104,8 +129,51 @@ pub fn handle_mcp_jsonrpc(
     }
 }
 
-fn mcp_tool_definitions() -> Value {
-    json!([
+// Match the two read-only URIs proposed in openmv/openmv#3326.
+// Clone the Arc before encoding so the camera worker can keep publishing frames.
+fn read_resource(shared: &AppShared, params: &Value) -> Result<Value, Value> {
+    let uri = params["uri"].as_str().filter(|s| !s.is_empty())
+        .ok_or_else(|| json!({"code": -32602, "message": "Expected a resource URI"}))?;
+    let unavailable = || json!({"code": -32002, "message": "Resource unavailable", "data": {"uri": uri}});
+    let state = shared.read().map_err(|_| json!({"code": -32603, "message": "State unavailable"}))?;
+    match uri {
+        "openmv://info" => {
+            let info = json!({
+                "connected": state.connected,
+                "device_page": state.board.name(),
+                "maix_connected": state.maix.host.is_some(),
+                "external_image_source": state.external_source,
+                "port": state.port_name,
+                "protocol": state.protocol_version,
+                "firmware": state.firmware_version,
+                "cached_frame": state.frame.as_ref().map(|f| json!({
+                    "seq": f.seq, "ts_ms": f.ts_ms, "width": f.width, "height": f.height
+                }))
+            });
+            Ok(json!({"uri": uri, "mimeType": "application/json", "text": info.to_string()}))
+        }
+        "openmv://frame/latest" => {
+            let frame = state.frame.clone().ok_or_else(unavailable)?;
+            drop(state);
+            let jpeg = frame_to_jpeg(&frame, false, None)
+                .map_err(|e| json!({"code": -32603, "message": e}))?;
+            Ok(json!({"uri": uri, "mimeType": "image/jpeg", "blob": base64_encode(&jpeg)}))
+        }
+        _ => Err(unavailable()),
+    }
+}
+
+fn mcp_tool_definitions(board: crate::workspace::Board) -> Value {
+    let mut tools=json!([
+        crate::lighting::definition(),
+        {
+            "name":"openmv_maixcam",
+            "description":"Use the active GUI MaixCam SSH session. status is read-only. Other actions require session permission. preview or run replaces the current Lite script. Use lite_preview(img) to publish images. No automatic login.",
+            "inputSchema":{"type":"object","required":["action"],"properties":{
+                "action":{"type":"string","enum":["status","run","preview","stop"]},
+                "script":{"type":"string","description":"MaixPy source for run"}
+            }}
+        },
         {
             "name": "openmv_ports",
             "description": "List available Windows serial ports, prioritizing OpenMV camera VIDs.",
@@ -330,7 +398,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "openmv_editor",
-            "description": "Read or update the built-in Python code editor in OpenMV Lite GUI for seamless human + AI co-editing.",
+            "description": "Read or update the built-in Python code editor in VisionLink GUI for seamless human + AI co-editing.",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
@@ -353,7 +421,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "openmv_auto_lab",
-            "description": "Automatically compute an optimal LAB threshold for a target ROI while suppressing one or more background distractor ROIs, returning target_recall and background_fp_ratio.",
+            "description": "Automatically compute an optimal LAB threshold for a target ROI while suppressing one or more background distractor ROIs, returning target_recall and background_fp_ratio. Set history_frames for fixed-ROI sampled pixel validation and Python code. Cached frames may predate reconnects.",
             "inputSchema": {
                 "type": "object",
                 "required": ["target"],
@@ -381,6 +449,7 @@ fn mcp_tool_definitions() -> Value {
                             }
                         }
                     },
+                    "history_frames": { "type": "integer", "minimum": 2, "maximum": 240, "description": "Use up to N recent frames with stationary target and background ROIs. Omit for single-frame mode." },
                     "min_recall": { "type": "number", "default": 0.85 }
                 }
             }
@@ -397,7 +466,9 @@ fn mcp_tool_definitions() -> Value {
                 }
             }
         }
-    ])
+    ]);
+    tools.as_array_mut().unwrap().retain(|t| board.supports(t["name"].as_str().unwrap_or("")));
+    tools
 }
 
 fn tool_text(val: Value, is_error: bool) -> Value {
@@ -425,7 +496,18 @@ fn execute_mcp_tool(
     shared: &AppShared,
     cmd_tx: &Sender<WorkerCommand>,
 ) -> Value {
+    if !shared.read().is_ok_and(|st|st.board.supports(name)){
+        return tool_text(json!({"error":"Tool unavailable on this device page"}),true);
+    }
     match name {
+        "openmv_maixcam" => match crate::maix::tool(shared, args) {
+            Ok(data) => tool_text(data, false),
+            Err(error) => tool_text(json!({"error":error}), true),
+        },
+        "openmv_lighting_lab" => match crate::lighting::run(shared, args) {
+            Ok(data) => tool_text(data, false),
+            Err(error) => tool_text(json!({"error":error}), true),
+        },
         "openmv_ports" => tool_text(json!({ "ports": list_serial_ports_dto() }), false),
 
         "openmv_connect" => {
@@ -1000,6 +1082,31 @@ fn execute_mcp_tool(
         }
 
         "openmv_auto_lab" => {
+            if let Some(n) = args.get("history_frames") {
+                let result = (|| -> Result<crate::history_lab::Report, String> {
+                    let count = n.as_u64().filter(|v| (2..=240).contains(v))
+                        .ok_or("history_frames must be an integer from 2 to 240")? as usize;
+                    let target = serde_json::from_value(args["target"].clone())
+                        .map_err(|e| format!("invalid target: {e}"))?;
+                    let backgrounds: Vec<LabBatchRegion> = serde_json::from_value(
+                        args.get("backgrounds").cloned().unwrap_or_else(|| json!([]))
+                    ).map_err(|e| format!("invalid backgrounds: {e}"))?;
+                    let min = match args.get("min_recall") {
+                        Some(v) => v.as_f64().ok_or("invalid min_recall")? as f32,
+                        None => 0.85,
+                    };
+                    let frames: Vec<_> = {
+                        let st = shared.read().map_err(|_| "state unavailable")?;
+                        let history = &st.frame_history;
+                        history.iter().skip(history.len().saturating_sub(count)).cloned().collect()
+                    };
+                    crate::history_lab::optimize(&frames, &target, &backgrounds, min, None)
+                })();
+                return match result {
+                    Ok(report) => tool_text(json!(report), false),
+                    Err(error) => tool_text(json!({"error": error}), true),
+                };
+            }
             let Some(frame) = shared.read().ok().and_then(|st| st.frame.clone()) else {
                 return tool_text(json!({ "error": "no frame available" }), true);
             };
@@ -1096,7 +1203,7 @@ fn execute_mcp_tool(
     }
 }
 
-/// Stdio MCP bridge (`openmv-lite.exe --mcp [--http-port 18080]`):
+/// Stdio MCP bridge (`visionlink.exe --mcp [--http-port 18080]`):
 /// Reads newline-delimited JSON-RPC 2.0 lines from stdin, forwards each to the running
 /// GUI instance at `http://127.0.0.1:<port>/mcp`, and writes responses to stdout.
 pub fn run_mcp_stdio_bridge(http_port: u16) {
@@ -1123,7 +1230,7 @@ pub fn run_mcp_stdio_bridge(http_port: u16) {
                     "id": id,
                     "error": {
                         "code": -32000,
-                        "message": format!("Cannot reach openmv-lite GUI on 127.0.0.1:{http_port}: {err}. Please launch openmv-lite.exe first.")
+                        "message": format!("Cannot reach visionlink GUI on 127.0.0.1:{http_port}: {err}. Please launch visionlink.exe first.")
                     }
                 });
                 let _ = writeln!(stdout, "{err_json}");
@@ -1174,5 +1281,44 @@ fn forward_to_http_mcp(http_port: u16, body: &str) -> Result<Option<String>, Str
         Ok(None)
     } else {
         Ok(Some(trimmed.to_owned()))
+    }
+}
+
+
+#[cfg(test)]
+mod resource_tests {
+    use super::*;
+    use crate::state::FrameData;
+
+    #[test]
+    fn resources_are_read_only_and_work_offline() {
+        let shared = AppShared::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let request = |method: &str, params: Value| {
+            let req = json!({"jsonrpc":"2.0", "id":7, "method":method, "params":params});
+            let reply = handle_mcp_jsonrpc(&req.to_string(), &shared, &tx).unwrap();
+            assert_eq!(reply["id"], 7);
+            reply
+        };
+        assert_eq!(request("initialize", json!({}))["result"]["capabilities"]["resources"]["subscribe"], false);
+        let list = request("resources/list", json!({}));
+        assert_eq!(list["result"]["resources"].as_array().unwrap().len(), 2);
+        let read = |uri: &str| request("resources/read", json!({"uri":uri}));
+        assert_eq!(request("resources/read", json!({}))["error"]["code"], -32602);
+        assert_eq!(read("openmv://unknown")["error"]["code"], -32002);
+        assert_eq!(read("openmv://frame/latest")["error"]["code"], -32002);
+        shared.write().unwrap().frame = Some(std::sync::Arc::new(FrameData {
+            width: 1, height: 1, rgb: vec![255, 0, 0], jpeg: None,
+            seq: 42, ts_ms: 123, log_cursor: 0,
+        }));
+        let data = read("openmv://info");
+        let info: Value = serde_json::from_str(data["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(info["connected"], false);
+        assert_eq!(info["cached_frame"]["seq"], 42);
+        let image = read("openmv://frame/latest");
+        let blob = image["result"]["contents"][0]["blob"].as_str().unwrap();
+        let jpeg = base64_decode(blob).unwrap();
+        assert_eq!(image::load_from_memory(&jpeg).unwrap().width(), 1);
+        assert!(rx.try_recv().is_err());
     }
 }

@@ -543,7 +543,7 @@ fn worker_loop(shared: AppShared, cmd_rx: Receiver<WorkerCommand>, egui_ctx: egu
                         client = Some(dev);
 
                         if let Ok(mut st) = shared.write() {
-                            st.connected = true;
+                            st.usb_takeover();
                             st.port_name = Some(target_port.clone());
                             st.protocol_version = Some(proto_ver);
                             st.firmware_version = fw_ver;
@@ -753,7 +753,7 @@ fn handle_command(
                         ctx.fps_window_start = Instant::now();
                         *client = Some(dev);
                         if let Ok(mut st) = shared.write() {
-                            st.connected = true;
+                            st.usb_takeover();
                             st.port_name = Some(port_name.clone());
                             st.protocol_version = Some(proto_ver);
                             st.firmware_version = fw_ver;
@@ -806,7 +806,7 @@ fn handle_command(
                     *client = Some(dev);
 
                     if let Ok(mut st) = shared.write() {
-                        st.connected = true;
+                        st.usb_takeover();
                         st.port_name = Some(port_name.clone());
                         st.protocol_version = Some(proto_ver);
                         st.firmware_version = fw_ver;
